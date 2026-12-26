@@ -126,6 +126,14 @@ func Page[T any](t *Tx, bucket, prefix string, reverse bool, limit int) []T {
 // PageUntil supports keyset pagination without counting or loading prior
 // rows. A cursor can narrow the requested prefix, never widen it.
 func PageUntil[T any](t *Tx, bucket, prefix, before string, reverse bool, limit int) []T {
+	return page[T](t, bucket, prefix, before, "", reverse, limit)
+}
+
+// PageAfter advances within a prefix even if the caller removed the cursor row.
+func PageAfter[T any](t *Tx, bucket, prefix, after string, limit int) []T {
+	return page[T](t, bucket, prefix, "", after, false, limit)
+}
+func page[T any](t *Tx, bucket, prefix, before, after string, reverse bool, limit int) []T {
 	out := []T{}
 	if t.err != nil {
 		return out
@@ -141,7 +149,14 @@ func PageUntil[T any](t *Tx, bucket, prefix, before string, reverse bool, limit 
 		}
 		upper = before
 	}
-	rows, err := t.sql.Query(query+" LIMIT ?", bucket, prefix, upper, limit)
+	lower := prefix
+	if after != "" {
+		if !strings.HasPrefix(after, prefix) {
+			return out
+		}
+		lower = after + "\x00"
+	}
+	rows, err := t.sql.Query(query+" LIMIT ?", bucket, lower, upper, limit)
 	if err != nil {
 		t.err = err
 		return out
@@ -161,4 +176,12 @@ func PageUntil[T any](t *Tx, bucket, prefix, before string, reverse bool, limit 
 	}
 	t.err = rows.Err()
 	return out
+}
+
+func (t *Tx) Count(bucket, prefix string) int {
+	var n int
+	if t.err == nil {
+		t.err = t.sql.QueryRow("SELECT count(*) FROM objects WHERE bucket=? AND key>=? AND key<?", bucket, prefix, prefix+"\xff").Scan(&n)
+	}
+	return n
 }

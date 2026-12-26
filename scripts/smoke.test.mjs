@@ -33,6 +33,7 @@ test('demo connects two isolated projects with the same task name', { timeout: 9
     () => cli('status'),
     (e) => JSON.parse(e.stderr).code === 'PROJECT_REQUIRED',
   )
+  assert.deepEqual(cli('summary').map((p) => p.project), ['studio', 'shop'])
   const points = []
   for (const [project, count] of [
     ['studio', 3],
@@ -117,7 +118,7 @@ test('packaged Hub, console, agent, offline primary and real standby restore', a
     children.push(service)
     return service
   }
-  start('hub', join(install, 'hub'))
+  const panel = start('hub', join(install, 'hub'))
   const source = start('worker', primary)
   await until(async () => {
     for (const child of children) assert.equal(child.exitCode, null, 'service stopped before ready')
@@ -127,6 +128,8 @@ test('packaged Hub, console, agent, offline primary and real standby restore', a
       if (e.code !== 'ECONNREFUSED') throw e
     }
   }, 'HTTPS')
+  assert.equal((await request(port, ca, '/readyz')).status, 200)
+  assert.equal((await request(port, ca, '/metrics')).status, 401)
   const page = await request(port, ca, '/')
   assert.equal(page.status, 200)
   const html = page.body.toString('utf8')
@@ -141,6 +144,12 @@ test('packaged Hub, console, agent, offline primary and real standby restore', a
   await until(() => cli('capabilities').workers[0]?.grants.length, 'worker inventory')
   assert.deepEqual(cli('projects').projects, ['studio'])
   assert.equal(cli('--project', 'studio', 'status').project, 'studio')
+  const doctor = JSON.parse(execFileSync(bin, ['doctor', '--config', join(primary, 'worker.json'), '--probe'], {
+    timeout: 20000, encoding: 'utf8',
+  }))
+  for (const check of ['hub_mtls_registration', 'repository_identity_read', 'tls_identity']) {
+    assert(doctor.some((r) => r.check === check && r.state === 'pass'))
+  }
   const file = 'examples/documents.json'
   const preview = cli('policy-preview', file)
   assert.equal(preview.expectedRevision, 0)
@@ -168,18 +177,28 @@ test('packaged Hub, console, agent, offline primary and real standby restore', a
   assert.equal(latest.test.snapshotId, latest.backup.snapshotId)
   assert.equal(cli('snapshots', 'documents').length, 1)
   assert.equal(cli('snapshots', 'documents')[0].testedAt, latest.test.finishedAt)
+  const verify = cli('verify', 'documents', 'read-catalog')
+  const evidence = await until(() => {
+    const p = cli('reliability').policies[0]
+    return p.catalog?.runId === verify.id && p
+  }, 'full verification and acknowledged restic catalogue')
+  assert.equal(evidence.catalog.matched, 1)
+  assert.equal(evidence.catalog.missing, 0)
+  assert.equal(evidence.fresh, true)
+  assert.equal(typeof evidence.testSeconds, 'number')
   await stop(source)
   assert.equal(source.exitCode, 0)
   renameSync(join(primary, 'repo.secret'), join(spare, 'repo.secret'))
   renameSync(primary, join(root, 'lost-node'))
   mkdirSync(join(spare, 'recovery'), { mode: 0o700 })
+  mkdirSync(join(spare, 'sandbox'), { mode: 0o700 })
   const cfg = join(spare, 'worker.json')
   const standby = read(cfg)
   standby.pollSeconds = 1
   standby.sources = [{ ref: 'documents', kind: 'files', requiredFiles: ['proof.txt'] }]
   standby.repositories = worker.repositories
-  standby.targets = worker.targets.filter((t) => t.ref === 'recovery')
-  standby.rules = [{ ...worker.rules[0], restoreOnly: true, targetRefs: ['recovery'] }]
+  standby.targets = worker.targets
+  standby.rules = [{ ...worker.rules[0], restoreOnly: true, targetRefs: ['recovery', 'sandbox'] }]
   writeFileSync(cfg, JSON.stringify(standby))
   start('worker', spare)
   await until(
@@ -199,4 +218,29 @@ test('packaged Hub, console, agent, offline primary and real standby restore', a
   assert.equal(readFileSync(restored, 'utf8'), 'operator reviewed the result')
   assert.equal(cli('policies')[0].workerId, 'worker-one')
   assert.equal(cli('incidents').length, 0)
+  const measurements = cli('reliability').policies[0]
+  assert.equal(typeof measurements.restoreSeconds, 'number')
+  assert.equal(typeof measurements.restorePointAgeSeconds, 'number')
+  assert.equal(measurements.standby, undefined)
+
+  // Opt in only after the manual recovery. The automatic drill must use
+  // a distinct disposable target even with the original worker unavailable.
+  await stop(panel)
+  hub.standbyChecks = [{ project: 'studio', policy: 'documents', workerId: 'spare', targetRef: 'sandbox', interval: 'P7D' }]
+  writeFileSync(hubPath, JSON.stringify(hub))
+  const restarted = start('hub', join(install, 'hub'))
+  await until(async () => {
+    assert.equal(restarted.exitCode, null)
+    try { return (await request(port, ca, '/readyz')).status === 200 } catch (e) {
+      if (e.code !== 'ECONNREFUSED') throw e
+    }
+  }, 'restarted Hub')
+  const proof = await until(() => cli('reliability').policies[0].standby, 'scheduled standby drill')
+  assert.equal(proof.workerId, 'spare')
+  assert.equal(proof.trigger, 'standby')
+  assert.equal(proof.kind, 'test')
+  assert.equal(proof.targetRef, 'sandbox')
+  assert.equal(proof.snapshotId, latest.backup.snapshotId)
+  assert.equal(proof.state, 'succeeded')
+  assert.equal(readFileSync(restored, 'utf8'), 'operator reviewed the result')
 })

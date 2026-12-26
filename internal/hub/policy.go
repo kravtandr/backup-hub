@@ -65,8 +65,12 @@ func (c *call) policy(apply bool) (any, error) {
 	if p.Project != c.actor.Project || apply && (c.req.PathValue("project") != p.Project || c.req.PathValue("name") != p.Name) {
 		return nil, denied
 	}
-	change, err := c.prepare(p, store.List[model.Plan](c.tx, "plans", c.key("")), c.inventories())
+	plans := store.List[model.Plan](c.tx, "plans", c.key(""))
+	change, err := c.prepare(p, plans, c.inventories())
 	if err != nil {
+		return nil, err
+	}
+	if err = validateReplica(change.Next, plans); err != nil {
 		return nil, err
 	}
 	if !apply {
@@ -86,6 +90,15 @@ func (c *call) policy(apply bool) (any, error) {
 }
 
 func (c *call) savePolicy(plan model.Plan) {
+	// Never display a selection for a superseded calendar. Keep the last
+	// inventory, including minimums and evidence of missing points.
+	var catalog model.CatalogResult
+	if c.tx.Get("catalog", c.key(plan.Name), &catalog) && catalog.Retention != nil && (plan.Retention == nil || *plan.Retention != catalog.Retention.Target) {
+		catalog.Retention = nil
+		catalog.Insufficient = shortfall(catalog)
+		c.tx.Put("catalog", c.key(plan.Name), catalog)
+		c.incident("retention", plan.Name, "RETENTION_SHORTFALL", catalog.RunID, catalog.Insufficient)
+	}
 	c.tx.Put("plans", c.key(plan.Name), plan)
 	c.auditPolicy("policy.apply", plan.Name, "accepted", plan.Revision)
 }
@@ -118,10 +131,10 @@ func (c *call) prepare(p model.Policy, plans []model.Plan, inventory []model.Inv
 	if e := choice.Allows(p); e != nil {
 		return nil, bad(e.Error())
 	}
-	if exists && (prev.WorkerID != host || prev.SourceKind != choice.SourceKind || prev.SourceRef != p.SourceRef || prev.RepositoryRef != p.RepositoryRef || prev.RepositoryID != choice.RepositoryID || prev.RetentionRef != p.RetentionRef) {
+	if exists && (prev.WorkerID != host || prev.SourceKind != choice.SourceKind || prev.SourceRef != p.SourceRef || prev.RepositoryRef != p.RepositoryRef || prev.RepositoryID != choice.RepositoryID || prev.RetentionRef != p.RetentionRef || prev.ReplicaOf != p.ReplicaOf || prev.OriginRepositoryID != choice.OriginRepositoryID) {
 		return nil, conflict("IMMUTABLE_BINDING")
 	}
-	if exists && c.actor.Role != "owner" && (model.Period(p.Interval) > model.Period(prev.Interval) || model.Period(p.MaxRecoveryPointAge) > model.Period(prev.MaxRecoveryPointAge) || prev.RestoreTest != nil && (p.RestoreTest == nil || model.Period(p.RestoreTest.Interval) > model.Period(prev.RestoreTest.Interval))) {
+	if exists && c.actor.Role != "owner" && (!p.Retention.Covers(prev.Retention) || model.Period(p.Interval) > model.Period(prev.Interval) || model.Period(p.MaxRecoveryPointAge) > model.Period(prev.MaxRecoveryPointAge) || prev.RestoreTest != nil && (p.RestoreTest == nil || model.Period(p.RestoreTest.Interval) > model.Period(prev.RestoreTest.Interval))) {
 		return nil, denied
 	}
 	for _, other := range plans {
@@ -143,6 +156,7 @@ func (c *call) prepare(p model.Policy, plans []model.Plan, inventory []model.Inv
 		plan.AckRevision = 0
 		plan.WorkerID = host
 		plan.RepositoryID = choice.RepositoryID
+		plan.OriginRepositoryID = choice.OriginRepositoryID
 		plan.UpdatedAt = c.now
 		if !exists {
 			plan.CreatedAt = c.now
@@ -193,7 +207,28 @@ func (c *call) runList(snapshots bool) (any, error) {
 		}
 		before = timelineKey(r)
 	}
-	return c.recent(bucket, policy, before, 500), nil
+	page := c.recent(bucket, policy, before, 500)
+	if snapshots {
+		verified := map[string]string{}
+		for i, b := range page {
+			if !b.Trusted() {
+				continue
+			}
+			id, seen := verified[b.Policy]
+			if !seen {
+				var catalog model.CatalogResult
+				if c.tx.Get("catalog", c.key(b.Policy), &catalog) && catalog.Retention != nil {
+					id = catalog.RunID
+				}
+				verified[b.Policy] = id
+			}
+			var d model.RetentionDecision
+			if id != "" && c.tx.Get("retention", b.Key(), &d) && d.VerifyRunID == id {
+				page[i].Retention = &d
+			}
+		}
+	}
+	return page, nil
 }
 func timelineKey(r model.Run) string {
 	// A fixed-width fraction preserves chronology for entries in one second.
@@ -202,6 +237,22 @@ func timelineKey(r model.Run) string {
 
 func (c *call) saveRun(r model.Run) {
 	c.tx.Put("runs", r.Key(), r)
+	if r.State == "running" {
+		c.tx.Put("active-runs", r.Key(), r)
+	} else if r.Final() {
+		c.tx.Delete("active-runs", r.Key())
+		c.tx.Delete("progress", r.Key())
+		c.tx.Delete("asked", r.Key())
+		c.incident("running", r.ID, "", "", false)
+	}
+	if r.State == "unknown" && r.Code == "DELIVERY_UNCERTAIN" {
+		c.tx.Put("receipts", c.key(r.WorkerID+"/"+r.ID), r.ID)
+	} else if r.State != "queued" {
+		c.tx.Delete("receipts", c.key(r.WorkerID+"/"+r.ID))
+	}
+	if r.State != "queued" {
+		c.incident("pending", r.ID, "", "", false)
+	}
 	timestamp := timelineKey(r)
 	c.tx.Put("timeline", c.key(timestamp), r.ID)
 	c.tx.Put("timeline-policy", c.key(r.Policy+"/"+timestamp), r.ID)
@@ -252,6 +303,14 @@ func (c *call) launch() (any, error) {
 		return nil, conflict("WAITING_FOR_WORKER")
 	}
 	r := model.NewRun(plan, body.Kind, "manual", c.now)
+	if plan.ReplicaOf != "" && body.Kind == "backup" {
+		var err error
+		r, err = c.transfer(plan)
+		if err != nil {
+			return nil, err
+		}
+	}
+	setStartDeadline(&r)
 	if err := c.admit(r, ""); err != nil {
 		return nil, err
 	}
@@ -288,7 +347,7 @@ func (c *call) previewRestore() (any, error) {
 	var snap model.Run
 	var id string
 	if !model.Name(in.Policy) || !model.Digest(in.SnapshotID) || !c.tx.Get("plans", c.key(in.Policy), &p) ||
-		!c.tx.Get("snapshots", c.key(in.Policy+"/"+in.SnapshotID), &id) || !c.tx.Get("runs", c.key(id), &snap) || !snap.Full() || !snap.Matches(p) {
+		!c.tx.Get("snapshots", c.key(in.Policy+"/"+in.SnapshotID), &id) || !c.tx.Get("runs", c.key(id), &snap) || !snap.Full() || snap.Missing || !snap.Matches(p) {
 		return nil, missing
 	}
 	target, err := c.target(p, in.WorkerID, in.TargetRef)
@@ -339,6 +398,11 @@ func (c *call) restore() (any, error) {
 	var current model.Plan
 	if !c.tx.Get("plans", c.key(r.Policy), &current) || current.Revision != r.Revision || !r.Matches(current) {
 		return nil, conflict("STALE_REVISION")
+	}
+	var original string
+	var point model.Run
+	if !c.tx.Get("snapshots", c.key(r.Policy+"/"+r.SnapshotID), &original) || !c.tx.Get("runs", c.key(original), &point) || point.Missing {
+		return nil, conflict("SNAPSHOT_MISSING")
 	}
 	dest, err := c.target(current, r.WorkerID, r.TargetRef)
 	if err != nil || (r.Kind == "test") != (dest.Purpose == "test") {

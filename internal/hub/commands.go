@@ -11,7 +11,14 @@ import (
 // never permission to repeat a restore. A running operation outlives its
 // start deadline. Its worker remains authoritative for the final result.
 func (c *call) expire(r *model.Run) bool {
-	if r.State != "queued" || r.ExpiresAt == nil || r.ExpiresAt.After(c.now) {
+	if r.State != "queued" {
+		return false
+	}
+	// Pre-upgrade backup and verify commands had no deadline.
+	if r.ExpiresAt == nil && manualReadOrBackup(*r) {
+		setStartDeadline(r)
+	}
+	if r.ExpiresAt == nil || r.ExpiresAt.After(c.now) {
 		return false
 	}
 	var unissued bool
@@ -21,8 +28,8 @@ func (c *call) expire(r *model.Run) bool {
 		r.Finish("unknown", "DELIVERY_UNCERTAIN", c.now)
 	}
 	c.saveRun(*r)
-	c.incident(r.Kind, r.Policy, r.Code, r.ID, true)
-	c.auditPolicy("restore."+r.Code, r.Policy, r.ID, r.Revision)
+	c.incident(outcomeKind(*r), r.Policy, r.Code, r.ID, true)
+	c.auditPolicy(r.Kind+"."+r.Code, r.Policy, r.ID, r.Revision)
 	c.alertRun(*r)
 	return true
 }
@@ -36,7 +43,10 @@ func (c *call) admit(r model.Run, reviewed string) error {
 		if !v.Final() {
 			return conflict("ALREADY_RUNNING")
 		}
-		if v.State == "unknown" && v.ExpiresAt != nil {
+		if v.Trigger == "replica" && v.State == "unknown" && c.tx.Get("receipts", c.key(v.WorkerID+"/"+v.ID), new(string)) {
+			return conflict("ALREADY_RUNNING")
+		}
+		if v.State == "unknown" && v.Trigger != "replica" && !manualReadOrBackup(v) && v.ExpiresAt != nil {
 			if reviewed != v.ID || c.actor.Role != "owner" {
 				return conflict("REVIEW_PREVIOUS_RUN")
 			}
@@ -54,29 +64,50 @@ func (c *call) admit(r model.Run, reviewed string) error {
 	return nil
 }
 
+func manualReadOrBackup(r model.Run) bool {
+	return r.Trigger == "manual" && (r.Kind == "backup" || r.Kind == "verify")
+}
+func setStartDeadline(r *model.Run) {
+	deadline := r.RequestedAt.Add(time.Hour)
+	r.ExpiresAt = &deadline
+}
+
 // The delivery marker changes in the same transaction that constructs the
 // response. A lost response therefore counts as possible delivery.
 func (c *call) commands(worker string) []model.Run {
 	out := []model.Run{}
-	for _, r := range store.Page[model.Run](c.tx, "commands", c.key(worker+"/"), false, 100) {
-		if c.expire(&r) {
-			continue
-		}
-		var p model.Plan
-		if !c.tx.Get("plans", c.key(r.Policy), &p) || p.Revision != r.Revision || !r.Matches(p) {
-			var unissued bool
-			if c.tx.Get("unissued", r.Key(), &unissued) && unissued {
-				r.Finish("failed", "STALE_REVISION", c.now)
-				c.saveRun(r)
-				c.auditPolicy("run.stale", r.Policy, r.ID, r.Revision)
+	prefix := c.key(worker + "/")
+	// Page past blocked jobs. Limit eligible deliveries, not rows examined.
+	for after := ""; len(out) < 100; {
+		page := store.PageAfter[model.Run](c.tx, "commands", prefix, after, 100)
+		for _, r := range page {
+			after = prefix + r.ID
+			if c.expire(&r) {
+				continue
 			}
-			continue
+			var p model.Plan
+			if !c.tx.Get("plans", c.key(r.Policy), &p) || p.Revision != r.Revision || !r.Matches(p) ||
+				r.Trigger == "standby" && !c.standbyAuthorized(p, r) || r.Trigger == "replica" && !c.sourcePresent(r) {
+				var unissued bool
+				if c.tx.Get("unissued", r.Key(), &unissued) && unissued {
+					r.Finish("failed", "STALE_REVISION", c.now)
+					c.saveRun(r)
+					c.auditPolicy("run.stale", r.Policy, r.ID, r.Revision)
+				}
+				continue
+			}
+			if p.WorkerID == worker && p.AckRevision != p.Revision {
+				continue
+			}
+			c.tx.Delete("unissued", r.Key())
+			out = append(out, r)
+			if len(out) == 100 {
+				break
+			}
 		}
-		if p.WorkerID == worker && p.AckRevision != p.Revision {
-			continue
+		if len(page) < 100 {
+			break
 		}
-		c.tx.Delete("unissued", r.Key())
-		out = append(out, r)
 	}
 	return out
 }

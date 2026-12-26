@@ -122,6 +122,18 @@ func TestPostgresRoundTrip(t *testing.T) {
 		}
 	}
 	standby.RequiredTable = "orders"
+	standby.Validation = &config.PGValidation{RequiredTables: []string{"public.orders", "public.Order-Parts"}, MinimumRows: map[string]int{"public.orders": 2}, RequiredColumns: map[string][]string{"public.orders": {"id", "note"}}, RequiredExtensions: []string{"plpgsql"}}
+	test.ID = model.ID("run")
+	if r := e.Execute(ctx, test); r.State != "succeeded" {
+		t.Fatal("data validation", r)
+	}
+	for _, v := range []*config.PGValidation{{MinimumRows: map[string]int{"public.orders": 3}}, {RequiredColumns: map[string][]string{"public.orders": {"missing"}}}, {RequiredTables: []string{"public.order_view"}}, {RequiredExtensions: []string{"absent"}}} {
+		standby.Validation = v
+		if err := validateData(ctx, standby, targetDB); err != issue("RESTORE_CHECK_FAILED") {
+			t.Fatal("unexpected validation", err)
+		}
+	}
+	standby.Validation = nil
 	primary.Database = "missing_db"
 	if r := e.Execute(ctx, job("backup")); r.Code != "EXPORT_FAILED" || r.Full() {
 		t.Fatal("incomplete export accepted", r)

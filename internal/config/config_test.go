@@ -167,3 +167,59 @@ func TestOnlyInventoryLeavesWorker(t *testing.T) {
 		t.Fatal("remote database without verified TLS")
 	}
 }
+
+func TestValidationOnlyOnIsolatedTargets(t *testing.T) {
+	p := &PG{Host: "127.0.0.1", Port: 5432, Database: "restore", User: "tester", Isolated: true, PassFile: "/private/db", Validation: &PGValidation{MinimumRows: map[string]int{"sales.Order-Parts": 20}, RequiredColumns: map[string][]string{"sales.Order-Parts": {"product", "pieces"}}, RequiredExtensions: []string{"plpgsql"}}}
+	if !validPG(p, true) || validPG(p, false) {
+		t.Fatal("validation must be confined to restore targets")
+	}
+	for _, v := range []PGValidation{
+		{}, {RequiredTables: []string{"orders"}}, {RequiredTables: []string{"pg_catalog.pg_class"}},
+		{MinimumRows: map[string]int{"public.orders": 0}}, {MinimumRows: map[string]int{"public.a b": 2}},
+		{RequiredColumns: map[string][]string{"public.orders": {"a'"}}}, {RequiredExtensions: []string{"bad;"}},
+	} {
+		p.Validation = &v
+		if validPG(p, true) {
+			t.Fatal("invalid configuration accepted", v)
+		}
+	}
+}
+func TestOptInMaintenanceLimits(t *testing.T) {
+	h := Hub{DB: "/private/hub.db", Listen: "127.0.0.1:8443", Actors: []Actor{{ID: "owner", Role: "owner", Project: "shop", TokenHash: strings.Repeat("a", 64)}},
+		AutoExport: &AutoExport{Directory: "/exports", Interval: "P1D"}, StandbyChecks: []StandbyCheck{{Project: "shop", WorkerID: "spare", Policy: "docs", TargetRef: "sandbox", Interval: "P7D"}},
+		Telegram: []Telegram{{Project: "shop", ID: "operations", ChatID: "-1", TokenFile: "/private/bot", TimeZone: "UTC", RemindInterval: "PT1H", EscalateAfter: "PT2H", EscalationChatID: "-2"}}}
+	if err := h.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	bad := func(s *string, replacement string) {
+		t.Helper()
+		old := *s
+		*s = replacement
+		if h.Validate() == nil {
+			t.Errorf("allowed %q", replacement)
+		}
+		*s = old
+	}
+	bad(&h.AutoExport.Directory, "/")
+	bad(&h.AutoExport.Interval, "PT1M")
+	bad(&h.Telegram[0].RemindInterval, "PT14M")
+	bad(&h.Telegram[0].EscalationChatID, "-1")
+	bad(&h.Telegram[0].EscalateAfter, "")
+	bad(&h.StandbyChecks[0].Interval, "PT5M")
+	g := model.Grant{VerifyInterval: "P7D", MinimumSnapshots: 4, MinimumHistory: "P28D"}
+	if !g.ValidMaintenance() {
+		t.Fatal("valid maintenance settings refused")
+	}
+	g.RestoreOnly = true
+	if g.ValidMaintenance() {
+		t.Fatal("maintenance on a standby")
+	}
+	g = model.Grant{VerifyInterval: "PT5M"}
+	if g.ValidMaintenance() {
+		t.Fatal("unsafe full-read cadence")
+	}
+	g = model.Grant{MinimumSnapshots: model.MaxCatalog + 1}
+	if g.ValidMaintenance() {
+		t.Fatal("unreachable history threshold")
+	}
+}

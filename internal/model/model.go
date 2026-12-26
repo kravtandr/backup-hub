@@ -77,6 +77,8 @@ type ProjectManifest struct {
 	Policies   []BackupSpec `json:"policies"`
 }
 type BackupSpec struct {
+	ReplicaOf           string       `json:"replicaOf,omitempty"`
+	Retention           *Retention   `json:"retention,omitempty"`
 	Name                string       `json:"name"`
 	SourceRef           string       `json:"sourceRef"`
 	RepositoryRef       string       `json:"repositoryRef"`
@@ -88,13 +90,14 @@ type BackupSpec struct {
 
 type Plan struct {
 	Policy
-	SourceKind   string    `json:"sourceKind"`
-	WorkerID     string    `json:"workerId"`
-	RepositoryID string    `json:"repositoryId"`
-	Revision     int       `json:"revision"`
-	CreatedAt    time.Time `json:"createdAt"`
-	UpdatedAt    time.Time `json:"updatedAt"`
-	AckRevision  int       `json:"ackRevision"`
+	OriginRepositoryID string    `json:"originRepositoryId,omitempty"`
+	SourceKind         string    `json:"sourceKind"`
+	WorkerID           string    `json:"workerId"`
+	RepositoryID       string    `json:"repositoryId"`
+	Revision           int       `json:"revision"`
+	CreatedAt          time.Time `json:"createdAt"`
+	UpdatedAt          time.Time `json:"updatedAt"`
+	AckRevision        int       `json:"ackRevision"`
 }
 
 type PolicyPreview struct {
@@ -124,23 +127,37 @@ type Target struct {
 }
 
 type Grant struct {
-	SourceRef       string   `json:"sourceRef"`
-	SourceKind      string   `json:"sourceKind"`
-	RepositoryRef   string   `json:"repositoryRef"`
-	RepositoryID    string   `json:"repositoryId"`
-	Backend         string   `json:"backend"`
-	Protection      string   `json:"protection"`
-	RetentionRef    string   `json:"retentionRef"`
-	MinInterval     string   `json:"minInterval"`
-	MinTestInterval string   `json:"minTestInterval"`
-	MaxBytes        uint64   `json:"maxBytes,omitempty"`
-	Targets         []Target `json:"targets"`
-	RestoreOnly     bool     `json:"restoreOnly"`
-	Monitored       bool     `json:"monitored"`
+	ReplicaOf          string   `json:"replicaOf,omitempty"`
+	OriginRepositoryID string   `json:"originRepositoryId,omitempty"`
+	VerifyInterval     string   `json:"verifyInterval,omitempty"`
+	MinimumSnapshots   int      `json:"minimumSnapshots,omitempty"`
+	MinimumHistory     string   `json:"minimumHistory,omitempty"`
+	SourceRef          string   `json:"sourceRef"`
+	SourceKind         string   `json:"sourceKind"`
+	RepositoryRef      string   `json:"repositoryRef"`
+	RepositoryID       string   `json:"repositoryId"`
+	Backend            string   `json:"backend"`
+	Protection         string   `json:"protection"`
+	RetentionRef       string   `json:"retentionRef"`
+	MinInterval        string   `json:"minInterval"`
+	MinTestInterval    string   `json:"minTestInterval"`
+	MaxBytes           uint64   `json:"maxBytes,omitempty"`
+	Targets            []Target `json:"targets"`
+	RestoreOnly        bool     `json:"restoreOnly"`
+	Monitored          bool     `json:"monitored"`
 }
 
+func (g Grant) ValidMaintenance() bool {
+	return (g.VerifyInterval == "" || !g.RestoreOnly && Period(g.VerifyInterval) >= time.Hour && Period(g.VerifyInterval) <= 365*24*time.Hour) &&
+		g.MinimumSnapshots >= 0 && g.MinimumSnapshots <= MaxCatalog && (g.MinimumHistory == "" || Period(g.MinimumHistory) >= time.Hour) && (!g.RestoreOnly || (g.MinimumSnapshots == 0 && g.MinimumHistory == ""))
+}
 func (g Grant) Valid() bool {
-	if !Name(g.SourceRef) || !Name(g.RepositoryRef) || !Digest(g.RepositoryID) || !Name(g.RetentionRef) ||
+	if g.ReplicaOf != "" || g.OriginRepositoryID != "" {
+		if !Name(g.ReplicaOf) || !Digest(g.OriginRepositoryID) || g.RepositoryID == g.OriginRepositoryID || g.RestoreOnly || g.Monitored {
+			return false
+		}
+	}
+	if !g.ValidMaintenance() || !Name(g.SourceRef) || !Name(g.RepositoryRef) || !Digest(g.RepositoryID) || !Name(g.RetentionRef) ||
 		!slices.Contains([]string{"files", "postgres"}, g.SourceKind) ||
 		!slices.Contains([]string{"local", "s3", "sftp", "rest"}, g.Backend) ||
 		!slices.Contains([]string{"standard", "append-only", "versioned"}, g.Protection) ||
@@ -159,8 +176,11 @@ func (g Grant) Valid() bool {
 	return !g.RestoreOnly || len(g.Targets) > 0
 }
 func (g Grant) Allows(p Policy) error {
-	if !g.Valid() || p.APIVersion != Version || !Name(p.Name) || !Name(p.Project) || p.SourceRef != g.SourceRef || p.RepositoryRef != g.RepositoryRef || p.RetentionRef != g.RetentionRef || g.RestoreOnly {
+	if !g.Valid() || p.APIVersion != Version || !Name(p.Name) || !Name(p.Project) || p.SourceRef != g.SourceRef || p.RepositoryRef != g.RepositoryRef || p.RetentionRef != g.RetentionRef || g.RestoreOnly || p.ReplicaOf != g.ReplicaOf || p.Name == p.ReplicaOf {
 		return errors.New("POLICY_NOT_ALLOWED")
+	}
+	if !p.Retention.Valid() {
+		return errors.New("INVALID_RETENTION")
 	}
 	interval := Period(p.Interval)
 	if interval < Period(g.MinInterval) || interval > 365*24*time.Hour || Period(p.MaxRecoveryPointAge) < interval {
@@ -182,6 +202,12 @@ type Inventory struct {
 }
 
 type Run struct {
+	ReplicaOf    string             `json:"replicaOf,omitempty"`
+	Origin       *Origin            `json:"origin,omitempty"`
+	Retention    *RetentionDecision `json:"retention,omitempty"` // Derived by the Hub after full verification.
+	ReviewReason string             `json:"reviewReason,omitempty"`
+	Missing      bool               `json:"missing,omitempty"`
+	Progress     *Progress          `json:"progress,omitempty"`
 	// Derived by Hub, never evidence supplied by a worker.
 	TestedAt        *time.Time `json:"testedAt,omitempty"`
 	RecoveryPointAt *time.Time `json:"recoveryPointAt,omitempty"`
@@ -211,7 +237,7 @@ type Run struct {
 }
 
 func NewRun(p Plan, kind, trigger string, at time.Time) Run {
-	return Run{ID: ID("run"), Project: p.Project, Policy: p.Name, Revision: p.Revision, WorkerID: p.WorkerID,
+	return Run{ReplicaOf: p.ReplicaOf, ID: ID("run"), Project: p.Project, Policy: p.Name, Revision: p.Revision, WorkerID: p.WorkerID,
 		Kind: kind, Trigger: trigger, State: "queued", SourceRef: p.SourceRef, RepositoryRef: p.RepositoryRef, RepositoryID: p.RepositoryID, RequestedAt: at}
 }
 
@@ -236,15 +262,24 @@ func (r Run) Point() time.Time {
 }
 func (r Run) Fresh(now time.Time, p Plan) bool {
 	age := now.Sub(r.Point())
-	return r.Full() && age >= -ClockTolerance && age <= Period(p.MaxRecoveryPointAge)
+	return r.Trusted() && age >= -ClockTolerance && age <= Period(p.MaxRecoveryPointAge)
 }
 func (r Run) Key() string { return r.Project + "/" + r.ID }
 func (r Run) Tags() []string {
-	return []string{"bh-project=" + r.Project, "bh-source=" + r.SourceRef, "bh-policy=" + r.Policy}
+	policy := r.Policy
+	if r.ReplicaOf != "" {
+		policy = r.ReplicaOf
+	}
+	return []string{"bh-project=" + r.Project, "bh-source=" + r.SourceRef, "bh-policy=" + policy}
 }
-func (r Run) RunTag() string { return "bh-run=" + r.ID }
+func (r Run) RunTag() string {
+	if r.Origin != nil {
+		return "bh-run=" + r.Origin.RunID
+	}
+	return "bh-run=" + r.ID
+}
 func (r Run) Matches(p Plan) bool {
-	return r.Project == p.Project && r.Policy == p.Name && r.SourceRef == p.SourceRef && r.RepositoryRef == p.RepositoryRef && r.RepositoryID == p.RepositoryID
+	return r.ReplicaOf == p.ReplicaOf && r.Project == p.Project && r.Policy == p.Name && r.SourceRef == p.SourceRef && r.RepositoryRef == p.RepositoryRef && r.RepositoryID == p.RepositoryID
 }
 func (r *Run) Finish(state, code string, now time.Time) {
 	r.State = state
@@ -276,17 +311,22 @@ type RestorePreview struct {
 }
 
 type SyncRequest struct {
-	SentAt      time.Time         `json:"sentAt"`
-	PlanDigests map[string]string `json:"planDigests"`
-	Inventory   Inventory         `json:"inventory"`
-	Acks        map[string]int    `json:"acks"`
-	Reports     []Run             `json:"reports"`
+	JournalMisses []string          `json:"journalMisses,omitempty"`
+	Observation   *Observation      `json:"observation,omitempty"`
+	Catalog       *CatalogPage      `json:"catalog,omitempty"`
+	SentAt        time.Time         `json:"sentAt"`
+	PlanDigests   map[string]string `json:"planDigests"`
+	Inventory     Inventory         `json:"inventory"`
+	Acks          map[string]int    `json:"acks"`
+	Reports       []Run             `json:"reports"`
 }
 type SyncResponse struct {
-	Quarantined []string `json:"quarantined,omitempty"`
-	Plans       []Plan   `json:"plans"`
-	Commands    []Run    `json:"commands"`
-	Accepted    []string `json:"accepted"`
+	CatalogAck     string   `json:"catalogAck,omitempty"`
+	JournalQueries []string `json:"journalQueries,omitempty"`
+	Quarantined    []string `json:"quarantined,omitempty"`
+	Plans          []Plan   `json:"plans"`
+	Commands       []Run    `json:"commands"`
+	Accepted       []string `json:"accepted"`
 }
 
 type Incident struct {

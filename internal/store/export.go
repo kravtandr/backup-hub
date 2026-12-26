@@ -71,3 +71,23 @@ func ExportPrepared(ctx context.Context, source, destination string, prepare fun
 	}
 	return nil
 }
+
+// Ready checks the live schema through the application's own connection.
+func (db *DB) Ready(ctx context.Context) error {
+	var n int
+	return db.sql.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM objects LIMIT 1)").Scan(&n)
+}
+
+// Check runs diagnostics without acquiring the writer lock or creating a DB.
+func Check(ctx context.Context, path string) error {
+	db, err := readOnly(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var verdict string
+	if err = db.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&verdict); err != nil || verdict != "ok" {
+		return errors.New("SQLite quick check failed")
+	}
+	return (&DB{sql: db}).Ready(ctx)
+}

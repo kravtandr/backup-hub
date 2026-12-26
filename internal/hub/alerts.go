@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ type DeliveryStatus struct {
 
 type message struct {
 	ID, Project, Profile, Incident, Text string
+	Escalation                           bool
 	Due                                  time.Time
 	Attempts                             int
 }
@@ -116,6 +118,9 @@ func (c *call) incident(kind, subject, code, runID string, active bool) {
 	} else {
 		now := c.now
 		v.Closed = &now
+		c.tx.Delete("outbox", c.key("escalate/"+id))
+		c.tx.Delete("escalated", c.key(id))
+		c.tx.Delete("reminded", c.key(id))
 		c.tx.Delete("open", key)
 	}
 	text := fmt.Sprintf("🔴 %s / %s · %s\n%s", v.Project, v.Subject, v.Kind, v.Code)
@@ -154,10 +159,34 @@ func (c *call) countFailure(r model.Run) {
 // while the SQLite transaction is open.
 func (h *Hub) Inspect() error {
 	now := h.now()
+	var disk model.Space
+	if h.Config.DB != "" {
+		disk = h.Disk.Read("hub", "", filepath.Dir(h.Config.DB), now)
+	}
 	return h.DB.Within(func(tx *store.Tx) error {
-		c := call{h: h, tx: tx, now: now}
+		c := call{h: h, tx: tx, now: now, actor: config.Actor{ID: "hub"}}
+		for _, project := range h.projects() {
+			c.actor.Project = project
+			c.ensureHistory()
+			var expiry time.Time
+			if tx.Get("maintenance", "server-expiry", &expiry) {
+				c.expiration("hub/server", expiry)
+			}
+			if disk.Total > 0 {
+				tx.Put("hub-disk", project, c.capacity("hub/state", disk))
+			}
+		}
+		for _, r := range store.List[model.Run](tx, "active-runs", "") {
+			c.actor.Project = r.Project
+			c.running(r)
+		}
+		inventories := make(map[string]model.Inventory)
 		for _, reg := range h.Config.Workers {
 			c.actor.Project = reg.Project
+			var expiry time.Time
+			if tx.Get("worker-cert", c.key(reg.ID), &expiry) {
+				c.expiration(reg.ID, expiry)
+			}
 			var inv model.Inventory
 			if !tx.Get("inventory", c.key(reg.ID), &inv) {
 				var since time.Time
@@ -167,15 +196,19 @@ func (h *Hub) Inspect() error {
 				}
 				inv.LastSeen = since
 			}
+			inventories[c.key(reg.ID)] = inv
 			c.incident("worker", reg.ID, "WORKER_OFFLINE", "", now.Sub(inv.LastSeen) > time.Duration(h.Config.OfflineAfterSeconds)*time.Second)
 		}
 		for _, r := range store.List[model.Run](tx, "commands", "") {
 			c.actor.Project = r.Project
 			c.actor.ID = "hub"
-			c.expire(&r)
+			if !c.expire(&r) {
+				c.incident("pending", r.ID, "COMMAND_WAITING", r.ID, now.Sub(r.RequestedAt) >= 5*time.Minute)
+			}
 		}
 		for _, p := range store.List[model.Plan](tx, "plans", "") {
 			c.actor.Project = p.Project
+			c.checkVerification(p, inventories[c.key(p.WorkerID)])
 			if p.WorkerID != "" && !c.registered(p.WorkerID) {
 				if p.AckRevision != 0 {
 					p.AckRevision = 0
@@ -200,8 +233,13 @@ func (h *Hub) Inspect() error {
 				c.incident("drill", p.Name, "", "", false)
 			}
 		}
+		for _, s := range h.Config.StandbyChecks {
+			c.actor.Project = s.Project
+			c.standbyCheck(s)
+		}
 		for _, p := range h.Config.Telegram {
 			c.actor.Project = p.Project
+			c.reminders(p)
 			zone, err := time.LoadLocation(p.TimeZone)
 			if err != nil {
 				return err
@@ -275,7 +313,15 @@ func (h *Hub) Deliver(ctx context.Context, sender Sender) error {
 		if e != nil {
 			deliveryErr = &notify.DeliveryError{Code: "INVALID_CREDENTIALS"}
 		} else {
-			deliveryErr = sender.Send(ctx, token, p.ChatID, m.Text)
+			chat := p.ChatID
+			if m.Escalation {
+				chat = p.EscalationChatID
+			}
+			if chat == "" {
+				deliveryErr = &notify.DeliveryError{Code: "PROFILE_REMOVED"}
+			} else {
+				deliveryErr = sender.Send(ctx, token, chat, m.Text)
+			}
 		}
 	}
 	if ctx.Err() != nil {
@@ -316,4 +362,41 @@ func (h *Hub) Deliver(ctx context.Context, sender Sender) error {
 		tx.Put("delivery", m.Project, state)
 		return nil
 	})
+}
+
+func (h *Hub) projects() []string {
+	var out []string
+	for _, a := range h.Config.Actors {
+		out = append(out, a.Project)
+		out = append(out, a.Projects...)
+	}
+	for _, r := range h.Config.Workers {
+		out = append(out, r.Project)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func (c *call) reminders(p config.Telegram) {
+	if p.RemindInterval == "" && p.EscalateAfter == "" {
+		return
+	}
+	for _, v := range c.openIncidents() {
+		id := c.key(v.ID)
+		text := fmt.Sprintf("%s / %s · %s · %s\n%s", v.Project, v.Subject, v.Kind, v.Code, v.ID)
+		if p.RemindInterval != "" {
+			last := v.Opened
+			c.tx.Get("reminded", id, &last)
+			if c.now.Sub(last) >= model.Period(p.RemindInterval) && !c.tx.Get("outbox", id, &message{}) {
+				v.Delivery = c.enqueue(v.ID, "Напоминание · "+text)
+				c.tx.Put("incidents", id, v)
+				c.tx.Put("reminded", id, c.now)
+			}
+		}
+		if p.EscalateAfter != "" && c.now.Sub(v.Opened) >= model.Period(p.EscalateAfter) && !c.tx.Get("escalated", id, &time.Time{}) {
+			m := message{ID: "escalate/" + v.ID, Escalation: true, Project: p.Project, Profile: p.ID, Text: "Эскалация · " + text, Due: c.now}
+			c.tx.Put("outbox", c.key(m.ID), m)
+			c.tx.Put("escalated", id, c.now)
+		}
+	}
 }

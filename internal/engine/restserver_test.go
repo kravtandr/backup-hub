@@ -107,6 +107,8 @@ func TestAppendOnlyStorage(t *testing.T) {
 	if !b.Full() {
 		t.Fatal("backup", b)
 	}
+	checkRemoteCopy(t, ctx, *r, b, "local")
+	checkRemoteCopy(t, ctx, *r, b, "s3")
 	client, err := (config.TLS{CAFile: r.CACert}).HTTPClient()
 	if err != nil {
 		t.Fatal(err)
@@ -138,5 +140,61 @@ func TestAppendOnlyStorage(t *testing.T) {
 	d.TargetRef = "sandbox"
 	if got := e.Execute(ctx, d); got.State != "succeeded" {
 		t.Fatal(got)
+	}
+}
+
+// A different worker pulls the exact point from the HTTPS-only server.
+// It has no source directory binding. The server allows locking, not pruning.
+func checkRemoteCopy(t *testing.T, ctx context.Context, source config.Repository, b model.Run, backend string) {
+	t.Helper()
+	c, err := fixture.Seed(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.Ref = "upstream"
+	c.ID = backend + "-worker"
+	if backend == "s3" {
+		// restic accepts a single CA bundle for its source and destination.
+		dest := syntheticBucket(t, c.Repositories[0])
+		roots := filepath.Join(t.TempDir(), "roots.pem")
+		var bundle []byte
+		for _, path := range []string{source.CACert, dest.CACert} {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bundle = append(bundle, b...)
+		}
+		if err = os.WriteFile(roots, bundle, 0600); err != nil {
+			t.Fatal(err)
+		}
+		source.CACert, dest.CACert = roots, roots
+		c.Repositories[0] = dest
+	}
+	c.Sources[0].Path = ""
+	c.Repositories = append(c.Repositories, source)
+	c.Rules[0].ReplicaOf = b.Policy
+	c.Rules[0].CopyFromRef = source.Ref
+	if err = c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	p := fixture.Plan(c)
+	p.ReplicaOf, p.OriginRepositoryID, p.Name = b.Policy, source.ID, backend+"-replica"
+	copy := model.NewRun(p, "backup", "replica", time.Now().UTC())
+	copy.DataAt, copy.Files, copy.Bytes = b.DataAt, b.Files, b.Bytes
+	copy.Origin = &model.Origin{RepositoryID: source.ID, RunID: b.ID, SnapshotID: b.SnapshotID}
+	got := (Engine{Config: c}).Execute(ctx, copy)
+	if !got.Trusted() || got.SnapshotID == b.SnapshotID || !got.Point().Equal(b.Point()) {
+		t.Fatal(backend, "remote replica", got.Code)
+	}
+	// Remove access to the primary without changing its declared backend.
+	c.Repositories[1].PasswordFile = filepath.Join(t.TempDir(), "unavailable")
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	test := model.NewRun(p, "test", "manual", time.Now().UTC())
+	test.SnapshotID, test.TargetRef = got.SnapshotID, "sandbox"
+	if restored := (Engine{Config: c}).Execute(ctx, test); restored.State != "succeeded" {
+		t.Fatal(backend, "standalone restore", restored.Code)
 	}
 }

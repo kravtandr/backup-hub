@@ -68,6 +68,12 @@ configuration.
 immediately below each title, including the current language. Update both
 in the same change; keep instructions, examples and commands equivalent.
 
+**Agent skill.** Any change that affects how an agent interacts with Backup Hub
+MUST update `skills/backup-hub/SKILL.md` and any affected skill references in
+the same change. This includes changes to CLI commands, MCP tools, API contracts,
+configuration, permissions and workflows. Keep instructions and examples in sync
+with the implementation.
+
 **Parallel edits.** Use separate Git worktrees when concurrent edits could
 interfere through shared files, generated outputs, the index or branch
 switches. If isolation is needed but unavailable, serialize the changes.
