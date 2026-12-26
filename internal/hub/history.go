@@ -21,6 +21,9 @@ func (c *call) indexTest(r model.Run) {
 	}
 }
 func (c *call) withEvidence(r model.Run) model.Run {
+	if r.State == "running" {
+		c.tx.Get("progress", r.Key(), &r.Progress)
+	}
 	if r.Full() {
 		c.tx.Get("tested", testKey(r), &r.TestedAt)
 	}
@@ -31,18 +34,21 @@ func incidentKey(v model.Incident) string {
 	return v.Project + "/" + v.Opened.UTC().Format("20060102T150405.000000000Z") + "/" + v.ID
 }
 
-// Seed the two derived indexes once for pre-upgrade databases. Read by
+// Seed derived indexes once for pre-upgrade databases. Read by
 // primary key in bounded chunks; a transaction rollback also rolls back the
 // marker. Subsequent polls read only open IDs or a single page.
 func (c *call) ensureHistory() {
 	var done bool
-	if c.tx.Get("history-v1", c.actor.Project, &done) && done {
+	if c.tx.Get("history-v1", c.actor.Project, &done) && done && c.tx.Get("active-v1", c.actor.Project, &done) && done {
 		return
 	}
 	for before := ""; ; {
 		page := store.PageUntil[model.Run](c.tx, "runs", c.key(""), before, true, 500)
 		for _, r := range page {
 			c.indexTest(r)
+			if r.State == "running" {
+				c.tx.Put("active-runs", r.Key(), r)
+			}
 		}
 		if len(page) < 500 {
 			break
@@ -59,6 +65,7 @@ func (c *call) ensureHistory() {
 		}
 		before = c.key(page[len(page)-1].ID)
 	}
+	c.tx.Put("active-v1", c.actor.Project, true)
 	c.tx.Put("history-v1", c.actor.Project, true)
 }
 func (c *call) readIncidents(ids []string) []model.Incident {

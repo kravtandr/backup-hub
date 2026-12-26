@@ -1,0 +1,15 @@
+{
+  "apiVersion": "backup-hub/v1",
+  "project": "studio",
+  "policies": [
+    {
+      "name": "documents",
+      "sourceRef": "documents",
+      "repositoryRef": "s3",
+      "interval": "PT6H",
+      "maxRecoveryPointAge": "PT8H",
+      "retentionRef": "managed",
+      "retention": {"last": 1}
+    }
+  ]
+}

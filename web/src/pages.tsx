@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { ReliabilityPanel } from './reliability'
 import { Agent } from './agent'
 import { Icon, Woodland } from './art'
 import type { SymbolName } from './art'
@@ -14,11 +15,12 @@ import {
   span,
   states,
   tested,
+  snapshotStatus,
   timestamp,
   utc,
   workerOnline,
 } from './data'
-import type { Incident, Overview, Run } from './data'
+import type { Incident, Overview, Run, Reliability, ProjectSummary } from './data'
 import { Badge, Empty } from './dialogs'
 import type { Open } from './dialogs'
 
@@ -28,6 +30,7 @@ export const pages = {
   snapshots: 'Снимки',
   history: 'Запуски',
   agent: 'Для агента',
+  reliability: 'Надёжность',
   workers: 'Воркеры',
   pulse: 'Инциденты',
   alerts: 'Уведомления',
@@ -35,7 +38,7 @@ export const pages = {
 }
 export type Page = keyof typeof pages
 export type Audit = { project: string; revision?: number; at: string; actor: string; action: string; subject: string; detail?: string }
-export type PageProps = { data: Overview; open: Open; page: Page; list?: Run[]; audit?: Audit[]; incidents?: Incident[] }
+export type PageProps = { reliability?: Reliability; summary?: ProjectSummary[]; switchProject: (id: string) => void; data: Overview; open: Open; page: Page; list?: Run[]; audit?: Audit[]; incidents?: Incident[] }
 type Section = Pick<PageProps, 'data' | 'open'> & { short?: boolean; search: string }
 
 function BlockTitle({ title, href, count }: { title: string; href: Page; count?: number }) {
@@ -303,7 +306,7 @@ function Runs({ data, open, short, search, list }: { list?: Run[] } & Section) {
               <b>{kinds[r.kind]}</b>
               <small>{r.policy}</small>
             </span>
-            <span className="initiator">{r.trigger === 'manual' ? 'По запросу' : 'По расписанию'}</span>
+            <span className="initiator">{r.trigger === 'replica' ? 'Репликация' : r.trigger === 'manual' ? 'По запросу' : r.trigger === 'standby' ? 'Запасной узел' : 'По расписанию'}</span>
             <span className="time" title={timestamp(r.requestedAt)}>
               {short ? age(data.now, r.requestedAt) : timestamp(r.requestedAt)}
               {r.finishedAt && <span className="runDuration"> · {elapsed(r)}</span>}
@@ -324,7 +327,7 @@ function Snapshots({ open, data, list, search }: Section & { list?: Run[] }) {
         <Empty>{!runs ? 'Загрузка…' : search ? 'Совпадений нет.' : 'Подтверждённых снимков пока нет.'}</Empty>
       ) : (
         runs.map((r) => {
-          const checked = !!r.testedAt
+          const checked = !!r.testedAt && !r.missing && !r.reviewReason
           return (
             <div className="snapshot row" key={r.id}>
               <button className="mainCell" onClick={() => open({ kind: 'run', run: r })}>
@@ -343,13 +346,14 @@ function Snapshots({ open, data, list, search }: Section & { list?: Run[] }) {
                 <small>
                   {r.repositoryRef} · {size(r.bytes)}
                 </small>
+                {r.retention && <small>{r.retention.reasons.length ? 'В отборе хранения' : 'Вне отбора хранения'}</small>}
               </span>
-              <span className={checked ? 'check checked' : 'check subtle'} title={checked ? utc(r.testedAt) : undefined}>
+              <span className={r.reviewReason || r.missing ? 'check condition' : checked ? 'check checked' : 'check subtle'} title={checked ? utc(r.testedAt) : undefined}>
                 <Icon name={checked ? 'shield' : 'clock'} size={17} />
-                {checked ? 'Проверено' : 'Без подтверждения'}
+                {snapshotStatus(r)}
               </span>
               {data.role !== 'viewer' && (
-                <button className="secondary" onClick={() => open({ kind: 'restore', snapshot: r })}>
+                <button className="secondary" disabled={r.missing} onClick={() => open({ kind: 'restore', snapshot: r })}>
                   Восстановить
                 </button>
               )}
@@ -373,11 +377,14 @@ const protection: Record<string, string> = {
   'append-only': 'Только добавление',
   versioned: 'Версионирование',
 }
-export function Content({ data, open, page, list, audit, incidents }: PageProps) {
+export function Content({ data, open, page, list, audit, incidents, reliability, summary, switchProject }: PageProps) {
   const [query, setQuery] = useState('')
   const search = query.trim().toLowerCase()
   const props = { data, open, search }
   const n = data.notifications
+  if (page === 'reliability') return reliability && summary
+    ? <ReliabilityPanel data={data} report={reliability} summary={summary} open={open} switchProject={switchProject} />
+    : <Empty>Загружаем результаты проверок…</Empty>
   if (page === 'agent') return <Agent data={data} />
   if (page === 'overview')
     return (

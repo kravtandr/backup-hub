@@ -1,0 +1,35 @@
+{
+  "apiVersion": "backup-hub/v1",
+  "project": "studio",
+  "policies": [
+    {
+      "name": "documents",
+      "sourceRef": "documents",
+      "repositoryRef": "vault",
+      "interval": "PT6H",
+      "maxRecoveryPointAge": "PT8H",
+      "retentionRef": "managed",
+      "retention": {"daily": 7, "weekly": 4, "monthly": 12}
+    },
+    {
+      "name": "documents-local",
+      "replicaOf": "documents",
+      "sourceRef": "documents",
+      "repositoryRef": "local",
+      "interval": "PT30M",
+      "maxRecoveryPointAge": "PT8H",
+      "retentionRef": "managed",
+      "retention": {"last": 8, "daily": 14}
+    },
+    {
+      "name": "documents-s3",
+      "replicaOf": "documents",
+      "sourceRef": "documents",
+      "repositoryRef": "s3",
+      "interval": "PT30M",
+      "maxRecoveryPointAge": "PT8H",
+      "retentionRef": "managed",
+      "retention": {"daily": 14, "weekly": 8, "monthly": 12, "yearly": 5}
+    }
+  ]
+}

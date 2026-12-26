@@ -4,6 +4,7 @@ package hub
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/kravtandr/backup-hub/internal/config"
+	"github.com/kravtandr/backup-hub/internal/health"
 	"github.com/kravtandr/backup-hub/internal/model"
 	"github.com/kravtandr/backup-hub/internal/store"
 )
@@ -25,6 +27,7 @@ import (
 var spec embed.FS
 
 type Hub struct {
+	Disk   health.Sampler
 	DB     *store.DB
 	Config config.Hub
 	Clock  func() time.Time
@@ -202,10 +205,24 @@ func (h *Hub) Handler(web fs.FS) http.Handler {
 				refuse(err)
 				return
 			}
+			if text, ok := result.(exposition); ok {
+				w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+				_, _ = io.WriteString(w, string(text))
+				return
+			}
 			response(w, 200, result)
 		})
 	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { response(w, 200, map[string]string{"status": "ok"}) })
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if h.DB == nil || h.DB.Ready(ctx) != nil {
+			response(w, 503, map[string]string{"status": "unavailable"})
+			return
+		}
+		response(w, 200, map[string]string{"status": "ready"})
+	})
 	mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, r *http.Request) {
 		b, _ := spec.ReadFile("openapi.json")
 		w.Header().Set("Content-Type", "application/json")
@@ -216,6 +233,9 @@ func (h *Hub) Handler(web fs.FS) http.Handler {
 	})
 	handle("POST /v1/projects/{project}/preview", "write", func(c *call) (any, error) { return c.project(false) })
 	handle("PUT /v1/projects/{project}", "write", func(c *call) (any, error) { return c.project(true) })
+	handle("GET /metrics", "read", (*call).metrics)
+	handle("GET /v1/summary", "directory", (*call).summary)
+	handle("GET /v1/reliability", "read", func(c *call) (any, error) { return c.reliability(), nil })
 	handle("GET /v1/status", "read", (*call).status)
 	handle("GET /v1/capabilities", "read", (*call).capabilities)
 	handle("GET /v1/policies", "read", func(c *call) (any, error) { return store.List[model.Plan](c.tx, "plans", c.key("")), nil })
@@ -259,6 +279,9 @@ func (h *Hub) Handler(web fs.FS) http.Handler {
 		return events, nil
 	})
 	handle("POST /v1/notification-profiles/{id}/test", "owner", (*call).testNotification)
+	handle("GET /v1/worker/ready", "worker", func(c *call) (any, error) {
+		return map[string]string{"project": c.actor.Project, "workerId": c.actor.ID}, nil
+	})
 	handle("POST /v1/worker/sync", "worker", (*call).syncWorker)
 	if web != nil {
 		mux.Handle("GET /", http.FileServerFS(web))

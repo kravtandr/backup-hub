@@ -45,15 +45,31 @@ type Registration struct {
 	Fingerprint string `json:"fingerprint"`
 }
 type Telegram struct {
-	ID          string `json:"id"`
-	Project     string `json:"project"`
-	TokenFile   string `json:"tokenFile"`
-	ChatID      string `json:"chatId"`
-	TimeZone    string `json:"timeZone"`
-	SummaryHour int    `json:"summaryHour"`
-	SendSuccess bool   `json:"sendSuccess"`
+	RemindInterval   string `json:"remindInterval,omitempty"`
+	EscalateAfter    string `json:"escalateAfter,omitempty"`
+	EscalationChatID string `json:"escalationChatId,omitempty"`
+	ID               string `json:"id"`
+	Project          string `json:"project"`
+	TokenFile        string `json:"tokenFile"`
+	ChatID           string `json:"chatId"`
+	TimeZone         string `json:"timeZone"`
+	SummaryHour      int    `json:"summaryHour"`
+	SendSuccess      bool   `json:"sendSuccess"`
+}
+type AutoExport struct {
+	Directory string `json:"directory"`
+	Interval  string `json:"interval"`
+}
+type StandbyCheck struct {
+	Project   string `json:"project"`
+	Policy    string `json:"policy"`
+	WorkerID  string `json:"workerId"`
+	TargetRef string `json:"targetRef"`
+	Interval  string `json:"interval"`
 }
 type Hub struct {
+	AutoExport          *AutoExport    `json:"autoExport,omitempty"`
+	StandbyChecks       []StandbyCheck `json:"standbyChecks,omitempty"`
 	connections         []Connection
 	Listen              string         `json:"listen"`
 	ProjectsDir         string         `json:"projectsDir,omitempty"`
@@ -65,15 +81,22 @@ type Hub struct {
 	OfflineAfterSeconds int            `json:"offlineAfterSeconds"`
 }
 
+type PGValidation struct {
+	RequiredTables     []string            `json:"requiredTables,omitempty"`
+	MinimumRows        map[string]int      `json:"minimumRows,omitempty"`
+	RequiredColumns    map[string][]string `json:"requiredColumns,omitempty"`
+	RequiredExtensions []string            `json:"requiredExtensions,omitempty"`
+}
 type PG struct {
-	Host          string `json:"host"`
-	Port          int    `json:"port"`
-	User          string `json:"user"`
-	Database      string `json:"database"`
-	PassFile      string `json:"passFile"`
-	RootCert      string `json:"rootCert,omitempty"`
-	Isolated      bool   `json:"isolated,omitempty"`
-	RequiredTable string `json:"requiredTable,omitempty"`
+	Validation    *PGValidation `json:"validation,omitempty"`
+	Host          string        `json:"host"`
+	Port          int           `json:"port"`
+	User          string        `json:"user"`
+	Database      string        `json:"database"`
+	PassFile      string        `json:"passFile"`
+	RootCert      string        `json:"rootCert,omitempty"`
+	Isolated      bool          `json:"isolated,omitempty"`
+	RequiredTable string        `json:"requiredTable,omitempty"`
 }
 type Source struct {
 	Ref           string   `json:"ref"`
@@ -97,15 +120,21 @@ type Destination struct {
 	Postgres *PG    `json:"postgres,omitempty"`
 }
 type Rule struct {
-	SourceRef       string   `json:"sourceRef"`
-	RepositoryRef   string   `json:"repositoryRef"`
-	TargetRefs      []string `json:"targetRefs"`
-	RetentionRef    string   `json:"retentionRef"`
-	MinInterval     string   `json:"minInterval"`
-	MinTestInterval string   `json:"minTestInterval"`
-	MaxBytes        uint64   `json:"maxBytes,omitempty"`
-	RestoreOnly     bool     `json:"restoreOnly,omitempty"`
-	MonitorFile     string   `json:"monitorFile,omitempty"`
+	ReplicaOf        string   `json:"replicaOf,omitempty"`
+	CopyFromRef      string   `json:"copyFromRef,omitempty"`
+	VerifyInterval   string   `json:"verifyInterval,omitempty"`
+	MinimumSnapshots int      `json:"minimumSnapshots,omitempty"`
+	MinimumHistory   string   `json:"minimumHistory,omitempty"`
+	BaselineID       string   `json:"baselineId,omitempty"`
+	SourceRef        string   `json:"sourceRef"`
+	RepositoryRef    string   `json:"repositoryRef"`
+	TargetRefs       []string `json:"targetRefs"`
+	RetentionRef     string   `json:"retentionRef"`
+	MinInterval      string   `json:"minInterval"`
+	MinTestInterval  string   `json:"minTestInterval"`
+	MaxBytes         uint64   `json:"maxBytes,omitempty"`
+	RestoreOnly      bool     `json:"restoreOnly,omitempty"`
+	MonitorFile      string   `json:"monitorFile,omitempty"`
 }
 type Worker struct {
 	ID             string        `json:"id"`
@@ -161,6 +190,9 @@ func Load(path string, dst any) error {
 	}
 	switch c := dst.(type) {
 	case *Hub:
+		if c.AutoExport != nil {
+			resolve(&c.AutoExport.Directory)
+		}
 		resolve(&c.DB)
 		resolve(&c.ProjectsDir)
 		tlsPaths(&c.TLS)
@@ -272,7 +304,21 @@ func (h *Hub) Validate() error {
 			return errors.New("invalid or duplicate worker")
 		}
 	}
+	if e := h.AutoExport; e != nil && (!filepath.IsAbs(e.Directory) || filepath.Clean(e.Directory) == "/" || model.Period(e.Interval) < time.Hour || model.Period(e.Interval) > 365*24*time.Hour) {
+		return errors.New("invalid automatic export settings")
+	}
+	checks := map[string]bool{}
+	for _, s := range h.StandbyChecks {
+		key := s.Project + "/" + s.Policy
+		if !model.Name(s.Project) || !model.Name(s.Policy) || !model.Name(s.WorkerID) || !model.Name(s.TargetRef) || model.Period(s.Interval) < time.Hour || model.Period(s.Interval) > 365*24*time.Hour || checks[key] {
+			return errors.New("invalid or duplicate standby check")
+		}
+		checks[key] = true
+	}
 	for _, p := range h.Telegram {
+		if p.RemindInterval != "" && model.Period(p.RemindInterval) < 15*time.Minute || (p.EscalateAfter != "" || p.EscalationChatID != "") && (!chatID.MatchString(p.EscalationChatID) || p.EscalationChatID == p.ChatID || model.Period(p.EscalateAfter) < 15*time.Minute) {
+			return errors.New("invalid reminder or escalation")
+		}
 		_, err := time.LoadLocation(p.TimeZone)
 		if err != nil || p.TimeZone == "" || p.SummaryHour < 0 || p.SummaryHour > 23 || !model.Name(p.ID) || !model.Name(p.Project) || profiles[p.Project] || !chatID.MatchString(p.ChatID) || !filepath.IsAbs(p.TokenFile) {
 			return errors.New("invalid or duplicate Telegram profile")
@@ -358,19 +404,24 @@ func (w Worker) Rule(src, repo string) Rule {
 	}
 	return Rule{}
 }
+
+// Grant describes one binding, without loading unrelated rules while scheduling.
+func (w Worker) Grant(rule Rule) model.Grant {
+	src := w.Source(rule.SourceRef)
+	repo := w.Repository(rule.RepositoryRef)
+	g := model.Grant{ReplicaOf: rule.ReplicaOf, OriginRepositoryID: w.Repository(rule.CopyFromRef).ID, VerifyInterval: rule.VerifyInterval, MinimumHistory: rule.MinimumHistory, MinimumSnapshots: rule.MinimumSnapshots, SourceRef: src.Ref, SourceKind: src.Kind, RepositoryRef: repo.Ref, RepositoryID: repo.ID,
+		Backend: repo.Backend(), Protection: repo.Protection, RetentionRef: rule.RetentionRef,
+		MinInterval: rule.MinInterval, MinTestInterval: rule.MinTestInterval, MaxBytes: rule.MaxBytes,
+		RestoreOnly: rule.RestoreOnly, Monitored: rule.MonitorFile != "", Targets: []model.Target{}}
+	for _, ref := range rule.TargetRefs {
+		g.Targets = append(g.Targets, w.Destination(ref).Target)
+	}
+	return g
+}
 func (w Worker) Inventory() model.Inventory {
-	inv := model.Inventory{WorkerID: w.ID, Project: w.Project, Grants: []model.Grant{}}
+	inv := model.Inventory{WorkerID: w.ID, Project: w.Project, Grants: make([]model.Grant, 0, len(w.Rules))}
 	for _, rule := range w.Rules {
-		src := w.Source(rule.SourceRef)
-		repo := w.Repository(rule.RepositoryRef)
-		g := model.Grant{SourceRef: src.Ref, SourceKind: src.Kind, RepositoryRef: repo.Ref, RepositoryID: repo.ID,
-			Backend: repo.Backend(), Protection: repo.Protection, RetentionRef: rule.RetentionRef,
-			MinInterval: rule.MinInterval, MinTestInterval: rule.MinTestInterval, MaxBytes: rule.MaxBytes,
-			RestoreOnly: rule.RestoreOnly, Monitored: rule.MonitorFile != "", Targets: []model.Target{}}
-		for _, ref := range rule.TargetRefs {
-			g.Targets = append(g.Targets, w.Destination(ref).Target)
-		}
-		inv.Grants = append(inv.Grants, g)
+		inv.Grants = append(inv.Grants, w.Grant(rule))
 	}
 	return inv
 }
@@ -381,7 +432,7 @@ func validPG(p *PG, target bool) bool {
 	if p == nil || p.Host == "" || p.Host[0] == '-' || strings.ContainsAny(p.Host, ",= \t\n") || !ident.MatchString(p.User) || !ident.MatchString(p.Database) || p.Port < 1 || p.Port > 65535 || !filepath.IsAbs(p.PassFile) || target && !p.Isolated {
 		return false
 	}
-	if p.RequiredTable != "" && !ident.MatchString(p.RequiredTable) {
+	if p.Validation != nil && (!target || !p.Validation.valid()) || p.RequiredTable != "" && !ident.MatchString(p.RequiredTable) {
 		return false
 	}
 	return filepath.IsAbs(p.Host) || p.Host == "127.0.0.1" || p.Host == "::1" || filepath.IsAbs(p.RootCert)
@@ -393,7 +444,8 @@ func PlanDigest(p model.Plan) string {
 		model.Policy
 		WorkerID, SourceKind, RepositoryID string
 		Revision                           int
-	}{p.Policy, p.WorkerID, p.SourceKind, p.RepositoryID, p.Revision})
+		OriginRepositoryID                 string `json:",omitempty"`
+	}{p.Policy, p.WorkerID, p.SourceKind, p.RepositoryID, p.Revision, p.OriginRepositoryID})
 	return Hash(b)
 }
 
@@ -480,11 +532,19 @@ func (w *Worker) Validate() error {
 		return fmt.Errorf("worker inventory exceeds %d bytes", model.MaxInventoryBytes)
 	}
 	for i, rule := range w.Rules {
-		if !inv.Grants[i].Valid() || !unique("rule:"+rule.SourceRef+"/", rule.RepositoryRef) {
+		if rule.BaselineID != "" && !model.Name(rule.BaselineID) || !inv.Grants[i].Valid() || !unique("rule:"+rule.SourceRef+"/", rule.RepositoryRef) {
 			return errors.New("invalid rule or unknown resource")
 		}
 		src := w.Source(rule.SourceRef)
-		if !rule.RestoreOnly && src.Path == "" && src.Postgres == nil {
+		if rule.ReplicaOf != "" || rule.CopyFromRef != "" {
+			from, to := w.Repository(rule.CopyFromRef), w.Repository(rule.RepositoryRef)
+			// restic copy has one environment and CA option for the two backends.
+			// Never combine two sets of credentials with the same variable names.
+			if !model.Name(rule.CopyFromRef) || rule.ReplicaOf == "" || from.ID == "" || from.ID == to.ID || from.Location == to.Location || from.PasswordFile == to.PasswordFile ||
+				from.Backend() == to.Backend() && len(from.SecretFiles) > 0 || from.CACert != "" && to.CACert != "" && from.CACert != to.CACert {
+				return errors.New("replica requires independent compatible repositories")
+			}
+		} else if !rule.RestoreOnly && src.Path == "" && src.Postgres == nil {
 			return errors.New("source has no local binding")
 		}
 		for _, ref := range rule.TargetRefs {
@@ -550,4 +610,41 @@ func separate(dirs, private []string) error {
 		}
 	}
 	return nil
+}
+
+func (v PGValidation) valid() bool {
+	table := func(s string) bool {
+		schema, name, ok := strings.Cut(s, ".")
+		return ok && ident.MatchString(schema) && ident.MatchString(name) && !strings.HasPrefix(schema, "pg_") && schema != "information_schema"
+	}
+	count := len(v.RequiredTables) + len(v.MinimumRows) + len(v.RequiredColumns) + len(v.RequiredExtensions)
+	if count == 0 || count > 128 {
+		return false
+	}
+	for _, s := range v.RequiredTables {
+		if !table(s) {
+			return false
+		}
+	}
+	for s, n := range v.MinimumRows {
+		if !table(s) || n < 1 || n > 1000000000 {
+			return false
+		}
+	}
+	for s, cols := range v.RequiredColumns {
+		if !table(s) || len(cols) < 1 || len(cols) > 128 {
+			return false
+		}
+		for _, c := range cols {
+			if !ident.MatchString(c) {
+				return false
+			}
+		}
+	}
+	for _, s := range v.RequiredExtensions {
+		if !ident.MatchString(s) {
+			return false
+		}
+	}
+	return true
 }

@@ -248,3 +248,64 @@ func TestOfflineSummary(t *testing.T) {
 		t.Fatalf("unexpected notification %v or incidents %v", s.payloads, incidents)
 	}
 }
+
+func TestRemindersAndEscalation(t *testing.T) {
+	h, now, restart := alertsHarness(t)
+	p := &h.Config.Telegram[0]
+	p.RemindInterval = "PT15M"
+	p.EscalateAfter = "PT30M"
+	p.EscalationChatID = "-99"
+	incident := func(active bool) {
+		t.Helper()
+		if err := h.DB.Within(func(tx *store.Tx) error {
+			c := call{h: h, tx: tx, now: *now, actor: config.Actor{Project: "shop"}}
+			c.incident("backup", "nightly", "STORAGE_FULL", "", active)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	incident(true)
+	s := &sender{}
+	flush := func() {
+		t.Helper()
+		for range 3 {
+			if err := h.Inspect(); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Deliver(t.Context(), s); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	flush()
+	*now = now.Add(15 * time.Minute)
+	flush()
+	restart()
+	flush()
+	if len(s.payloads) != 2 || !strings.Contains(s.payloads[1], "Напоминание") {
+		t.Fatal(s.payloads)
+	}
+	*now = now.Add(15 * time.Minute)
+	flush()
+	restart()
+	flush()
+	count := 0
+	for i, chat := range s.chats {
+		if chat == "-99" {
+			count++
+			if !strings.Contains(s.payloads[i], "Эскалация") {
+				t.Fatal(s.payloads)
+			}
+		}
+	}
+	if len(s.payloads) != 4 || count != 1 {
+		t.Fatal(s.chats)
+	}
+	incident(false)
+	*now = now.Add(time.Hour)
+	flush()
+	if len(s.payloads) != 5 || !strings.Contains(s.payloads[4], "устранена") {
+		t.Fatal(s.payloads)
+	}
+}

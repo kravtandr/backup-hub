@@ -61,23 +61,44 @@ func encodeFailure(r *model.Run, err error) {
 }
 
 func (e Engine) Execute(ctx context.Context, r model.Run) model.Run {
+	result, _ := e.ExecuteObserved(ctx, r, nil, nil)
+	return result
+}
+
+// The worker supplies its trusted baseline for this run only, never via the API.
+func (e Engine) ExecuteObserved(ctx context.Context, r model.Run, assess func(model.Run) string, progress func(model.Progress)) (model.Run, []string) {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(e.Config.TimeoutSeconds)*time.Second)
 	defer cancel()
-	if err := e.perform(ctx, &r); err != nil {
+	var output io.Writer
+	if progress != nil {
+		output = &progressWriter{id: r.ID, report: progress}
+	}
+	var ids []string
+	err := e.perform(ctx, &r, output)
+	if err == nil && r.Kind == "verify" {
+		ids, err = catalog(ctx, e.Config.Repository(r.RepositoryRef), r, e.Config.Source(r.SourceRef).Kind)
+		if err != nil {
+			err = issue("CATALOG_READ_FAILED")
+		}
+	}
+	if err != nil {
 		encodeFailure(&r, err)
-		return r
+		return r, nil
 	}
 	r.Finish("succeeded", "", time.Now().UTC())
-	if r.Full() {
+	if r.Full() && r.Origin == nil && assess != nil {
+		r.ReviewReason = assess(r)
+	}
+	if r.Trusted() && r.Origin == nil {
 		if path := e.Config.Rule(r.SourceRef, r.RepositoryRef).MonitorFile; path != "" {
 			addr, err := config.Secret(path)
 			r.MonitorFailed = err != nil || e.Monitor.Signal(ctx, addr) != nil
 		}
 	}
-	return r
+	return r, ids
 }
 
-func (e Engine) perform(ctx context.Context, r *model.Run) error {
+func (e Engine) perform(ctx context.Context, r *model.Run, output io.Writer) error {
 	c := e.Config
 	if c.Validate() != nil || c.ID != r.WorkerID || c.Project != r.Project || !model.RunID(r.ID) || !model.Name(r.Policy) {
 		return notAllowed
@@ -85,7 +106,7 @@ func (e Engine) perform(ctx context.Context, r *model.Run) error {
 	repo := c.Repository(r.RepositoryRef)
 	rule := c.Rule(r.SourceRef, r.RepositoryRef)
 	src := c.Source(r.SourceRef)
-	if src.Ref == "" || rule.SourceRef == "" || repo.ID != r.RepositoryID {
+	if src.Ref == "" || rule.SourceRef == "" || repo.ID != r.RepositoryID || r.Kind != "backup" && r.Origin != nil || !rule.RestoreOnly && rule.ReplicaOf != r.ReplicaOf {
 		return notAllowed
 	}
 	if r.ExpiresAt != nil && !time.Now().Before(*r.ExpiresAt) {
@@ -99,12 +120,18 @@ func (e Engine) perform(ctx context.Context, r *model.Run) error {
 		if rule.RestoreOnly || r.TargetRef != "" || r.SnapshotID != "" {
 			return notAllowed
 		}
-		return backup(ctx, repo, src, r, rule.MaxBytes)
+		if rule.ReplicaOf != "" {
+			return e.replicate(ctx, repo, rule, r, src.Kind, output)
+		}
+		if r.Origin != nil || r.Trigger == "replica" {
+			return notAllowed
+		}
+		return backup(ctx, repo, src, r, rule.MaxBytes, output)
 	case "verify":
 		if rule.RestoreOnly {
 			return notAllowed
 		}
-		_, err := restic(ctx, repo, "", "check", "--read-data")
+		_, err := resticTo(ctx, repo, "", output, "check", "--read-data")
 		return err
 	case "test", "restore":
 		target := c.Destination(r.TargetRef)
@@ -117,7 +144,7 @@ func (e Engine) perform(ctx context.Context, r *model.Run) error {
 		if r.ExpiresAt != nil && !time.Now().Before(*r.ExpiresAt) {
 			return issue("EXPIRED")
 		}
-		return restore(ctx, repo, src, target, r)
+		return restore(ctx, repo, src, target, r, output)
 	default:
 		return notAllowed
 	}
@@ -153,6 +180,12 @@ func (w *tail) Write(p []byte) (int, error) {
 	return n, nil
 }
 func restic(ctx context.Context, repo config.Repository, dir string, args ...string) ([]byte, error) {
+	return resticTo(ctx, repo, dir, nil, args...)
+}
+func resticTo(ctx context.Context, repo config.Repository, dir string, output io.Writer, args ...string) ([]byte, error) {
+	return resticFrom(ctx, repo, nil, dir, output, args...)
+}
+func resticFrom(ctx context.Context, repo config.Repository, from *config.Repository, dir string, output io.Writer, args ...string) ([]byte, error) {
 	if _, err := config.Secret(repo.PasswordFile); err != nil {
 		return nil, issue("INVALID_CREDENTIALS")
 	}
@@ -160,15 +193,28 @@ func restic(ctx context.Context, repo config.Repository, dir string, args ...str
 	if repo.CACert != "" {
 		env = append(env, "RESTIC_CACERT="+repo.CACert)
 	}
-	for k, path := range repo.SecretFiles {
-		s, err := config.Secret(path)
-		if err != nil {
+	repos := []config.Repository{repo}
+	if from != nil {
+		if _, err := config.Secret(from.PasswordFile); err != nil {
 			return nil, issue("INVALID_CREDENTIALS")
 		}
-		env = append(env, k+"="+s)
+		env = append(env, "RESTIC_FROM_REPOSITORY="+from.Location, "RESTIC_FROM_PASSWORD_FILE="+from.PasswordFile)
+		if repo.CACert == "" && from.CACert != "" {
+			env = append(env, "RESTIC_CACERT="+from.CACert)
+		}
+		repos = append(repos, *from)
+	}
+	for _, item := range repos {
+		for k, path := range item.SecretFiles {
+			s, err := config.Secret(path)
+			if err != nil {
+				return nil, issue("INVALID_CREDENTIALS")
+			}
+			env = append(env, k+"="+s)
+		}
 	}
 	base := []string{"--json", "--no-cache", "--retry-lock", "5s"}
-	if repo.Backend() == "sftp" {
+	if repo.Backend() == "sftp" || from != nil && from.Backend() == "sftp" {
 		base = append(base, "-o", "sftp.args=-oBatchMode=yes -oStrictHostKeyChecking=yes")
 	}
 	cmd := exec.CommandContext(ctx, "restic", append(base, args...)...)
@@ -176,6 +222,9 @@ func restic(ctx context.Context, repo config.Repository, dir string, args ...str
 	cmd.Env = env
 	var out, diagnostics tail
 	cmd.Stdout = &out
+	if output != nil {
+		cmd.Stdout = io.MultiWriter(&out, output)
+	}
 	cmd.Stderr = &diagnostics
 	cmd.WaitDelay = 2 * time.Second
 	err := cmd.Run()
@@ -258,7 +307,7 @@ func withinLimit(ctx context.Context, path string, limit uint64) error {
 	})
 }
 
-func backup(ctx context.Context, repo config.Repository, src config.Source, r *model.Run, maxBytes uint64) (result error) {
+func backup(ctx context.Context, repo config.Repository, src config.Source, r *model.Run, maxBytes uint64, output io.Writer) (result error) {
 	args := []string{"backup", "--host", r.WorkerID}
 	for _, tag := range append(r.Tags(), r.RunTag(), "bh-kind="+src.Kind, "bh-format=1") {
 		args = append(args, "--tag", tag)
@@ -288,7 +337,7 @@ func backup(ctx context.Context, repo config.Repository, src config.Source, r *m
 	if err := withinLimit(ctx, dir, maxBytes); err != nil {
 		return err
 	}
-	data, err := restic(ctx, repo, dir, append(args, "--", ".")...)
+	data, err := resticTo(ctx, repo, dir, output, append(args, "--", ".")...)
 	if err != nil {
 		return err
 	}
@@ -375,7 +424,7 @@ func cleanup(path string, result *error) {
 	}
 }
 
-func restore(ctx context.Context, repo config.Repository, src config.Source, dst config.Destination, r *model.Run) (result error) {
+func restore(ctx context.Context, repo config.Repository, src config.Source, dst config.Destination, r *model.Run, output io.Writer) (result error) {
 	if !existsDir(dst.Root) {
 		return issue("TARGET_UNAVAILABLE")
 	}
@@ -390,7 +439,7 @@ func restore(ctx context.Context, repo config.Repository, src config.Source, dst
 	if dst.Purpose == "test" || src.Kind == "postgres" {
 		defer cleanup(path, &result)
 	}
-	if _, err := restic(ctx, repo, "", "restore", r.SnapshotID, "--target", path, "--verify", "--overwrite", "never"); err != nil {
+	if _, err := resticTo(ctx, repo, "", output, "restore", r.SnapshotID, "--target", path, "--verify", "--overwrite", "never"); err != nil {
 		return err
 	}
 	if src.Kind == "postgres" {

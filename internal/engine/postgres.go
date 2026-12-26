@@ -86,5 +86,48 @@ func importDB(ctx context.Context, dst config.Destination, r *model.Run, dir str
 	if err != nil || result != "t" {
 		return issue("RESTORE_CHECK_FAILED")
 	}
+	return validateData(ctx, p, name)
+}
+
+// The only identifiers come from the owner's validated local configuration.
+// Check relation type before reading rows. No arbitrary SQL or unbounded COUNT(*).
+func validateData(ctx context.Context, p *config.PG, name string) error {
+	v := p.Validation
+	if v == nil {
+		return nil
+	}
+	check := func(sql string) bool {
+		result, err := pg(ctx, p, name, "psql", "-XAtq", "--set=ON_ERROR_STOP=1", "--command=BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; SELECT "+sql+"; ROLLBACK;")
+		return err == nil && result == "t"
+	}
+	tables := map[string]bool{}
+	for _, t := range v.RequiredTables {
+		tables[t] = true
+	}
+	for t := range v.MinimumRows {
+		tables[t] = true
+	}
+	for t := range v.RequiredColumns {
+		tables[t] = true
+	}
+	for t := range tables {
+		schema, table, _ := strings.Cut(t, ".")
+		rel := `"` + schema + `"."` + table + `"`
+		predicate := ` FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p') AND n.nspname='` + schema + `' AND c.relname='` + table + `'`
+		for _, col := range v.RequiredColumns[t] {
+			predicate += ` AND EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND a.attname='` + col + `')`
+		}
+		if !check("EXISTS (SELECT" + predicate + ")") {
+			return issue("RESTORE_CHECK_FAILED")
+		}
+		if rows := v.MinimumRows[t]; rows > 0 && !check("EXISTS (SELECT FROM "+rel+" OFFSET "+strconv.Itoa(rows-1)+" LIMIT 1)") {
+			return issue("RESTORE_CHECK_FAILED")
+		}
+	}
+	for _, ext := range v.RequiredExtensions {
+		if !check("EXISTS (SELECT FROM pg_catalog.pg_extension WHERE extname='" + ext + "')") {
+			return issue("RESTORE_CHECK_FAILED")
+		}
+	}
 	return nil
 }

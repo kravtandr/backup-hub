@@ -4,7 +4,7 @@
 
 <img align="right" src="web/public/squirrel.png" alt="" width="100" height="100" />
 
-Backup Hub is a self-hosted backup service for agents and people. The owner authorizes sources, repositories and restore targets. The agent schedules and runs operations through MCP, the CLI or HTTP. Each worker keeps a local copy of its policy and continues making backups while the control panel is offline.
+Backup Hub is a self-hosted backup service for agents and people. The owner authorizes sources, repositories and restore targets. The agent schedules and runs operations through MCP, the CLI or HTTP. Workers cache their policies. Primary backups continue while the Hub is offline; new replica transfers require the Hub.
 
 ```mermaid
 flowchart LR
@@ -17,7 +17,7 @@ flowchart LR
   Src["Files / pg_dump"] --> W
   W <-->|"restic"| Repo["Local volume · S3 · REST · SFTP"]
   W --> R["Isolated target"]
-  W -->|"successful backup"| M["External monitor"]
+  W -->|"trusted backup"| M["External monitor"]
 ```
 
 ## Quick start
@@ -100,6 +100,30 @@ If the response is lost, retry with the same key. Use a new key for a new operat
 
 Coordinate upgrades: export state first, then upgrade Hub, workers and clients in that order. An old worker's numeric acknowledgment without a plan digest no longer counts. If `PLAN_DIVERGED` appears after a rollback, the owner must reconcile and approve a new revision. `status` lists only open incidents; page through history with `bhctl incidents` and `bhctl incidents "$LAST_INCIDENT_ID"` (up to 500 entries). [Reconciliation procedure](docs/recovery.md).
 
+## Reliability and diagnostics
+
+Use the persistent example above. `doctor` checks local settings without sending alerts or creating a database. Only `--probe` contacts the Hub and reads the configured repository IDs. It does not prove write access, immutability or recoverability. A failed check exits nonzero.
+
+```sh
+.build/backup-hub doctor --config .runtime/studio/hub/hub.json
+PATH="$PWD/.tools/bin:$PATH" .build/backup-hub doctor --config .runtime/studio/worker/worker.json
+PATH="$PWD/.tools/bin:$PATH" .build/backup-hub doctor --config .runtime/studio/worker/worker.json --probe
+bhctl summary
+bhctl reliability
+```
+
+The **Reliability** page, CLI and MCP expose `summary` for explicitly granted projects and `reliability` for one project. `GET /healthz` checks HTTP, `GET /readyz` also checks local SQLite. For `GET /metrics` use HTTPS, a viewer bearer token and `X-Backup-Project` for multi-project credentials. Point age is measured against the configured RPO; data restore duration excludes the application restart and cutover.
+
+Manual `backup` and `verify` have a one-hour start deadline. Reuse the same key after a lost reply. Reconcile uncertain delivery before requesting another operation. Suspect snapshots (`reviewReason`) remain available for explicit review but do not advance the trusted recovery point or signal the external monitor. A complete catalogue after `verify` can flag missing snapshots, which cannot be selected for recovery.
+
+Only local owner settings enable scheduled full reads, minimum history checks, additional PostgreSQL validation, standby drills, automatic state exports, Telegram reminders and escalation. Review [configuration, thresholds and limitations](docs/operations.md#надёжность-и-диагностика) before enabling them. Keep independent copies of exports and credentials. No automatic pruning or production switch is enabled.
+
+## Retention and independent copies
+
+Choose **Задачи → Отбор точек хранения** or set `retention` on each job. [One S3 destination](examples/s3-only.json) can select only the latest point (`{"last":1}`) or use GFS (`{"daily":7,"weekly":4,"monthly":12}`). [VPS + local disk + S3](examples/gfs-three-workers.json) uses a primary and two `replicaOf` jobs. Each destination worker pulls the same trusted point via `restic copy`, with a separate repository ID, credentials and retention calendar. Check the same-point count in **Надёжность** and test each destination independently.
+
+After a full `verify` and catalogue sync, the Hub selects the union of latest points and non-empty UTC periods (ISO weeks; `yearly` is optional). Owner minimums and the newest tested point also apply. Selection is not deletion: `last: 1` does not cap physical storage. Replicas coalesce missed intervals to the latest trusted point. See [worker settings, limits and examples](docs/retention.md) before enabling transfers.
+
 ## Projects and agent configuration
 
 One Hub serves multiple projects. [Register each additional project](docs/operations.md#второй-проект-на-том-же-hub) once with `project-init`. Keep each project's worker identity, repository credentials and agent token separate. Place [`backup-hub.json`](examples/backup-hub.json) in the application repository. The file contains resource names and schedules, never credentials.
@@ -113,7 +137,7 @@ bhctl projects
 bhctl --project studio project-preview examples/backup-hub.json
 ```
 
-With multi-project credentials, select the project on each call using `--project` in the CLI, `project` in MCP or `X-Backup-Project` over HTTP. The directory is available without a selection. A declaration already identifies its project.
+Call `projects_list` and `summary` with `{}`: neither MCP tool accepts `project`. With multi-project credentials, select the project on every project-scoped call using `--project` in the CLI, `project` in MCP or `X-Backup-Project` over HTTP. In MCP preview and apply calls, the declaration itself identifies the project (`manifest.project` or `policy.project` for apply).
 
 ## Connect an agent
 
@@ -125,7 +149,7 @@ Launch the local MCP server over stdio from a trusted client. Use the absolute p
 .build/backup-hub mcp --config .runtime/studio/agent/client.json
 ```
 
-The repository includes the [backup-hub skill](skills/backup-hub/SKILL.md). For Codex, copy the entire `skills/backup-hub` directory to your chosen project or user skills directory. Configure the MCP connection and grant client access separately. The running Hub serves the [OpenAPI 3.1 contract](internal/hub/openapi.json) at `GET /openapi.json`. List commands with `.build/backup-hub --help`.
+The [backup-hub skill](skills/backup-hub/SKILL.md) includes [GFS and replica examples](skills/backup-hub/references/retention.md) and a [diagnostics and incident guide](skills/backup-hub/references/diagnostics.md). For Codex, copy the entire `skills/backup-hub` directory to your chosen project or user skills directory. Configure the MCP connection and grant client access separately. The running Hub serves the [OpenAPI 3.1 contract](internal/hub/openapi.json) at `GET /openapi.json`. List commands with `.build/backup-hub --help`.
 
 ## Scope of the first version
 

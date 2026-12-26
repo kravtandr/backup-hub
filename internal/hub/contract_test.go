@@ -79,7 +79,7 @@ func TestPublicContract(t *testing.T) {
 			}
 		}
 	}
-	if len(ids) != 18 {
+	if len(ids) != 21 {
 		t.Fatalf("unexpected operation count %d", len(ids))
 	}
 	var check func(reflect.Type, map[string]bool)
@@ -98,6 +98,9 @@ func TestPublicContract(t *testing.T) {
 		}
 	}
 	for name, value := range map[string]any{
+		"Origin": model.Origin{}, "Retention": model.Retention{}, "RetentionDecision": model.RetentionDecision{}, "RetentionResult": model.RetentionResult{}, "CopyCoverage": CopyCoverage{},
+		"Progress": model.Progress{}, "Observation": model.Observation{}, "Space": model.Space{}, "CatalogResult": model.CatalogResult{},
+		"Reliability": Reliability{}, "PolicyHealth": PolicyHealth{}, "WorkerHealth": WorkerHealth{}, "ProjectSummary": ProjectSummary{}, "ExportStatus": ExportStatus{},
 		"Projects": model.Projects{}, "ProjectManifest": model.ProjectManifest{}, "BackupSpec": model.BackupSpec{},
 		"ProjectPreview": model.ProjectPreview{}, "Preview": model.PolicyPreview{}, "RestoreDecision": model.RestoreDecision{},
 		"Policy": model.Policy{}, "Plan": model.Plan{}, "Target": model.Target{}, "Grant": model.Grant{},

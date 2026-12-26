@@ -37,6 +37,7 @@ func (c *call) project(apply bool) (any, error) {
 	type binding struct {
 		Revision                           int
 		WorkerID, SourceKind, RepositoryID string
+		OriginRepositoryID                 string `json:",omitempty"`
 	}
 	bindings := make([]binding, 0, len(m.Policies))
 	for index, spec := range m.Policies {
@@ -55,7 +56,15 @@ func (c *call) project(apply bool) (any, error) {
 		}
 		result.Changes = append(result.Changes, *change)
 		result.Changed = result.Changed || change.Changed
-		bindings = append(bindings, binding{change.Next.Revision, change.Next.WorkerID, change.Next.SourceKind, change.Next.RepositoryID})
+		bindings = append(bindings, binding{change.Next.Revision, change.Next.WorkerID, change.Next.SourceKind, change.Next.RepositoryID, change.Next.OriginRepositoryID})
+		if change.Previous == nil {
+			plans = append(plans, change.Next)
+		}
+	}
+	for i, v := range result.Changes {
+		if err := validateReplica(v.Next, plans); err != nil {
+			return nil, manifestError{err, i}
+		}
 	}
 	encoded, err := json.Marshal(struct {
 		Manifest model.ProjectManifest

@@ -292,3 +292,41 @@ func issueClient(dir, endpoint string, ca authority) (string, error) {
 	}
 	return Hash([]byte(token)), WriteJSON(filepath.Join(dir, "client.json"), Client{URL: endpoint, TokenFile: "token", CAFile: "ca.pem"})
 }
+
+// Identity validates the local key, certificate usage and configured trust
+// roots, including intermediate expiry. It cannot establish a remote pin.
+func (t TLS) Identity(workerID string) (time.Time, error) {
+	cfg, err := t.Server()
+	if err != nil {
+		return time.Time{}, err
+	}
+	pair := cfg.Certificates[0]
+	leaf := pair.Leaf
+	if leaf == nil {
+		return time.Time{}, errors.New("missing TLS certificate")
+	}
+	usage := x509.ExtKeyUsageServerAuth
+	if workerID != "" {
+		if leaf.Subject.CommonName != workerID {
+			return time.Time{}, errors.New("invalid worker identity")
+		}
+		usage = x509.ExtKeyUsageClientAuth
+	}
+	pool := x509.NewCertPool()
+	for _, raw := range pair.Certificate[1:] {
+		if cert, e := x509.ParseCertificate(raw); e == nil {
+			pool.AddCert(cert)
+		}
+	}
+	chains, err := leaf.Verify(x509.VerifyOptions{Roots: cfg.ClientCAs, Intermediates: pool, KeyUsages: []x509.ExtKeyUsage{usage}})
+	if err != nil {
+		return time.Time{}, err
+	}
+	at := leaf.NotAfter
+	for _, cert := range chains[0] {
+		if cert.NotAfter.Before(at) {
+			at = cert.NotAfter
+		}
+	}
+	return at, nil
+}

@@ -37,6 +37,7 @@ const usage = `backup-hub — encrypted backups and isolated restores
   init-containers --dir DIR [--port 8443] [--project ID] [--worker ID]  new private Compose/k3s example
   project-init --authority DIR --dir NEW_DIR --url HTTPS_URL --project ID --worker ID --agent ID [--owner ID]
   enroll --authority DIR --dir NEW_DIR --url HTTPS_URL --project ID --worker ID
+  doctor --config FILE [--probe]              local Hub/worker checks; probe worker mTLS and repository IDs
   export-state --config hub.json --dir NEW_DIR    local snapshot of Hub metadata
   hub --config hub.json                      HTTPS control plane
   worker --config worker.json                outbound mTLS worker
@@ -44,7 +45,7 @@ const usage = `backup-hub — encrypted backups and isolated restores
   ctl --config client.json [--project ID] COMMAND  JSON CLI
 
 Commands:
-  projects | status | capabilities | policies | incidents [BEFORE_ID] | audit
+  projects | summary | reliability | status | capabilities | policies | incidents [BEFORE_ID] | audit
   project-preview FILE | project-apply FILE EXPECTED_REVISION  (FILE may be -)
   snapshots [POLICY [BEFORE_RUN]] | runs [POLICY [BEFORE_RUN]] | run ID | incident ID
   policy-preview FILE | policy-apply FILE PREVIEW_TOKEN  (FILE may be -)
@@ -163,6 +164,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	path := fs.String("config", "", "configuration file")
 	var project string
+	var probe bool
+	if args[0] == "doctor" {
+		fs.BoolVar(&probe, "probe", false, "read-only worker connectivity checks")
+	}
 	if args[0] == "ctl" {
 		fs.StringVar(&project, "project", "", "project ID for this request (required for multi-project access)")
 	}
@@ -173,6 +178,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return errors.New(usage)
 	}
 	switch args[0] {
+	case "doctor":
+		return doctor(ctx, *path, probe, out)
 	case "hub":
 		var cfg config.Hub
 		if err := config.Load(*path, &cfg); err != nil {
@@ -183,7 +190,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return err
 		}
 		defer ln.Close()
-		return serveHub(ctx, cfg, ln)
+		return serveHub(ctx, cfg, ln, *path)
 	case "worker":
 		var cfg config.Worker
 		if err := config.Load(*path, &cfg); err != nil {
@@ -222,7 +229,7 @@ func ctl(ctx context.Context, c *client.Client, project string, args []string, o
 		if len(args) == 2 {
 			a.Before = args[1]
 		}
-	case "projects", "status", "capabilities", "policies", "audit":
+	case "projects", "reliability", "summary", "status", "capabilities", "policies", "audit":
 		if len(args) != 1 {
 			return errors.New(usage)
 		}
@@ -305,19 +312,53 @@ func server(handler http.Handler) *http.Server {
 	return &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 }
 
-func serveHub(ctx context.Context, c config.Hub, ln net.Listener) error {
+func serveHub(ctx context.Context, c config.Hub, ln net.Listener, configPath string) error {
 	db, err := store.Open(c.DB)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	h := &hub.Hub{Config: c, DB: db}
+	if c.AutoExport != nil {
+		child, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for child.Err() == nil {
+				if err := automaticExport(child, h, configPath); err != nil && child.Err() == nil {
+					slog.Error("automatic state export failed")
+				}
+				select {
+				case <-child.Done():
+					return
+				case <-time.After(time.Minute):
+				}
+			}
+		}()
+		defer func() { cancel(); <-done }()
+	}
 	return runPanel(ctx, h, ln)
 }
 
 func runPanel(ctx context.Context, h *hub.Hub, ln net.Listener) error {
 	tlsCfg, err := h.Config.TLS.Server()
 	if err != nil {
+		return err
+	}
+	// Never publish the previous certificate after a rotation. The leaf is
+	// still observable if server and client certificates use different roots.
+	expiry, err := h.Config.TLS.Identity("")
+	if err != nil && tlsCfg.Certificates[0].Leaf != nil {
+		expiry = tlsCfg.Certificates[0].Leaf.NotAfter
+	}
+	if err := h.DB.Within(func(tx *store.Tx) error {
+		if expiry.IsZero() {
+			tx.Delete("maintenance", "server-expiry")
+		} else {
+			tx.Put("maintenance", "server-expiry", expiry)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	srv := server(h.Handler(web.Bundle()))

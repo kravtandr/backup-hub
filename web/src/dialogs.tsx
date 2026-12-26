@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Icon } from './art'
+import { calendar, levels, profileOf, profiles, selection, tiers } from './retention'
+import type { Profile, Retention } from './retention'
 import {
   age,
   choices,
@@ -22,12 +24,13 @@ type Context = { data: Overview; call: API; open: Open; refresh: () => void; not
 type ActionProps = Context & { op: Operation }
 
 export function Badge({ run }: { run: Run }) {
+  if (run.missing || run.reviewReason) return <span className="badge warn">{run.missing ? 'Не найден' : 'Нужна проверка'}</span>
   const tone =
     run.state === 'succeeded' ? 'good' : run.state === 'running' || run.state === 'queued' ? 'active' : 'bad'
   return (
     <span className={'badge ' + tone} data-state={run.state}>
       {run.state === 'running' ? <Icon name="refresh" size={13} /> : <span className="pip" />}
-      {states[run.state]}
+      {run.progress ? run.progress.percent + ' %' : states[run.state]}
     </span>
   )
 }
@@ -107,15 +110,31 @@ function Info({ data, op, open, call }: ActionProps) {
           <Badge run={run} />
         </div>
         {error && <p className="message error" role="alert">{error} Статус запуска не обновлён.</p>}
+        {run.missing && <div className="message error">{descriptions.SNAPSHOT_MISSING}</div>}
+        {run.reviewReason && <div className="message warn">{descriptions[run.reviewReason]}</div>}
+        {run.progress && (
+          <div className="operationProgress">
+            <progress aria-label="Ход операции restic" max={100} value={run.progress.percent} />
+            <small>
+              {size(run.progress.bytesDone)} {run.progress.bytesTotal > 0 && `из ${size(run.progress.bytesTotal)}`}
+              {run.progress.bytesPerSecond && ` · ${size(run.progress.bytesPerSecond)}/с`}
+              {run.progress.secondsRemaining && ` · ещё ≈ ${span(run.progress.secondsRemaining)}`}
+            </small>
+            <small>Замер restic · {utc(run.progress.at)}</small>
+          </div>
+        )}
         {run.code && <div className="message error">{descriptions[run.code] || run.code}</div>}
         <dl>
           <Field title="Операция">{kinds[run.kind]}</Field>
           <Field title="Запуск">
             <Copy value={run.id} />
           </Field>
-          <Field title="Инициатор">{run.trigger === 'manual' ? 'По запросу' : 'Расписание'}</Field>
+          <Field title="Инициатор">{run.trigger === 'replica' ? 'Репликация' : run.trigger === 'manual' ? 'По запросу' : run.trigger === 'standby' ? 'Тест запасного узла' : 'Расписание'}</Field>
           <Field title="Воркер">{run.workerId}</Field>
           <Field title="Хранилище">{run.repositoryRef}</Field>
+          {run.replicaOf && <Field title="Основная задача">{run.replicaOf}</Field>}
+          {run.origin && <Field title="Исходный снимок"><Copy value={run.origin.snapshotId} /></Field>}
+          {run.retention && <Field title="Последний отбор">{selection(run.retention.reasons)}</Field>}
           {run.targetRef && <Field title="Цель">{run.targetRef}</Field>}
           <Field title="Начало">{timestamp(run.startedAt)}</Field>
           <Field title="Завершение">{timestamp(run.finishedAt)}</Field>
@@ -133,7 +152,7 @@ function Info({ data, op, open, call }: ActionProps) {
             </Field>
           )}
         </dl>
-        {run.state === 'succeeded' && run.kind === 'backup' && run.snapshotId && data.role !== 'viewer' && (
+        {run.state === 'succeeded' && run.kind === 'backup' && run.snapshotId && !run.missing && data.role !== 'viewer' && (
           <footer>
             <button className="primary" onClick={() => open({ kind: 'restore', snapshot: run })}>
               Восстановить из снимка
@@ -164,7 +183,12 @@ function Info({ data, op, open, call }: ActionProps) {
         </Field>
         <Field title="Интервал">{span(period(p.interval))}</Field>
         <Field title="Предельный возраст">{span(period(p.maxRecoveryPointAge))}</Field>
+        {p.replicaOf && <Field title="Реплика задачи">{p.replicaOf}</Field>}
         <Field title="Профиль хранения">{p.retentionRef}</Field>
+        <Field title="Отбор точек (UTC)">{calendar(p.retention)}</Field>
+        <Field title="Полное чтение">{grant?.verifyInterval ? span(period(grant.verifyInterval)) : 'Вручную'}</Field>
+        <Field title="Минимум снимков">{grant?.minimumSnapshots ?? 'Не задан'}</Field>
+        <Field title="Глубина истории">{grant?.minimumHistory ? span(period(grant.minimumHistory)) : 'Не задана'}</Field>
         <Field title="Лимит копии">{grant?.maxBytes ? size(grant.maxBytes) : 'Не задан'}</Field>
         <Field title="Внешний монитор">{grant?.monitored ? 'Подключён' : 'Нет'}</Field>
         <Field title="Последняя копия">{utc(ok?.backup?.dataAt)}</Field>
@@ -189,7 +213,7 @@ function Info({ data, op, open, call }: ActionProps) {
             disabled={pending || !!activeRun}
             onClick={() => open({ kind: 'execute', plan: p, action: 'backup' })}
           >
-            Создать копию
+            {p.replicaOf ? 'Обновить реплику' : 'Создать копию'}
           </button>
         </footer>
       )}
@@ -272,13 +296,16 @@ function PolicyForm({ op, data, call, open, notice, refresh, execute, busy, dial
       .map((g) => ({ ...g, workerId: w.workerId })),
   )
   const resource = (o: (typeof options)[number]) =>
-    [o.workerId, o.sourceRef, o.repositoryId, o.repositoryRef, o.sourceKind, o.retentionRef].join('/')
+    [o.workerId, o.sourceRef, o.repositoryId, o.repositoryRef, o.sourceKind, o.retentionRef, o.replicaOf, o.originRepositoryId].join('/')
   const [source, setSource] = useState(() => (options.length ? resource(options[0]) : ''))
   const [name, setName] = useState(prev?.name ?? '')
   const [interval, setInterval] = useState(prev?.interval ?? 'PT6H')
   const [ageLimit, setAgeLimit] = useState(prev?.maxRecoveryPointAge ?? 'PT8H')
   const [test, setTest] = useState(prev?.restoreTest?.targetRef ?? '')
   const [testInterval, setTestInterval] = useState(prev?.restoreTest?.interval ?? 'P7D')
+  const [profile, setProfile] = useState<Profile>(() => profileOf(prev?.retention))
+  const [custom, setCustom] = useState<Retention>(prev?.retention ?? profiles.gfs.value)
+  const retention = profile === 'custom' ? custom : profiles[profile].value
   const [preview, setPreview] = usePreview<PolicyPreview>(dialog)
   const g = options.find((o) => resource(o) === source)
   if (!g)
@@ -300,6 +327,8 @@ function PolicyForm({ op, data, call, open, notice, refresh, execute, busy, dial
     sourceRef: g.sourceRef,
     repositoryRef: g.repositoryRef,
     retentionRef: g.retentionRef,
+    replicaOf: g.replicaOf,
+    retention,
     interval,
     maxRecoveryPointAge: ageLimit,
     ...(test ? { restoreTest: { targetRef: test, interval: testInterval } } : {}),
@@ -316,6 +345,8 @@ function PolicyForm({ op, data, call, open, notice, refresh, execute, busy, dial
       preview.next.sourceRef !== g.sourceRef ||
       preview.next.repositoryId !== g.repositoryId ||
       preview.next.repositoryRef !== g.repositoryRef ||
+      preview.next.replicaOf !== g.replicaOf ||
+      preview.next.originRepositoryId !== g.originRepositoryId ||
       preview.next.workerId !== g.workerId
     )
       throw new Error('Доступные ресурсы изменились. Перепроверьте задачу.')
@@ -345,7 +376,10 @@ function PolicyForm({ op, data, call, open, notice, refresh, execute, busy, dial
             {span(period(interval))}
           </Field>
           <Field title="Предельный возраст">{span(period(ageLimit))}</Field>
+          {g.replicaOf && <Field title="Реплика задачи">{g.replicaOf}</Field>}
+          {g.originRepositoryId && <Field title="ID источника"><Copy value={g.originRepositoryId} /></Field>}
           <Field title="Профиль хранения">{g.retentionRef}</Field>
+          <Field title="Отбор точек (UTC)">{calendar(preview.next.retention)}</Field>
           <Field title="Пробное восстановление">
             {test ? test + ' каждые ' + span(period(testInterval)) : 'Выключено'}
           </Field>
@@ -387,11 +421,12 @@ function PolicyForm({ op, data, call, open, notice, refresh, execute, busy, dial
         <select value={source} onChange={(e) => pick(e.target.value)} disabled={!!prev}>
           {options.map((opt) => (
             <option value={resource(opt)} key={resource(opt)}>
-              {opt.sourceRef} → {opt.repositoryRef} ({opt.workerId})
+              {opt.replicaOf ? `Реплика ${opt.replicaOf}` : opt.sourceRef} → {opt.repositoryRef} ({opt.backend}, {opt.workerId})
             </option>
           ))}
         </select>
         <small>
+          {g.replicaOf && `Перенос последней доверенной точки задачи ${g.replicaOf}. `}
           Профиль хранения {g.retentionRef}. Интервал от {span(period(g.minInterval))}.
         </small>
       </label>
@@ -399,6 +434,27 @@ function PolicyForm({ op, data, call, open, notice, refresh, execute, busy, dial
         <Duration label="Интервал" value={interval} onChange={setInterval} />
         <Duration label="Предельный возраст" value={ageLimit} onChange={setAgeLimit} />
       </div>
+      <label>
+        Отбор точек хранения
+        <select value={profile} onChange={(e) => {
+          if (retention && profile !== 'custom') setCustom(retention)
+          setProfile(e.target.value as Profile)
+        }}>
+          {Object.entries(profiles).map(([key, option]) => <option key={key} value={key}>{option.label}</option>)}
+          <option value="custom">Свой календарь</option>
+        </select>
+        <small>Отбор после полной сверки с restic. Минимумы владельца сохраняются. Удаления нет.</small>
+      </label>
+      {profile === 'custom' && (
+        <fieldset className="calendarGrid">
+          <legend>Количество точек по периодам UTC · 0 отключает уровень</legend>
+          {levels.map((k) => <label key={k}>
+            {tiers[k]}
+            <input type="number" min={0} max={100000} value={custom[k] ?? ''}
+              placeholder="0" onChange={(e) => setCustom({ ...custom, [k]: e.target.value === '' ? undefined : Number(e.target.value) })} />
+          </label>)}
+        </fieldset>
+      )}
       <label>
         Пробное восстановление
         <select value={test} onChange={(e) => setTest(e.target.value)}>
@@ -475,6 +531,7 @@ function RestoreForm({ op, data, call, open, refresh, execute, busy, dialog }: F
       <div className="message">
         Данные будут развёрнуты в новой цели. Рабочее приложение продолжит использовать текущие данные.
       </div>
+      {s.reviewReason && <div className="message warn">{descriptions[s.reviewReason]}</div>}
       <dl>
         <Field title="Задача">{s.policy}</Field>
         <Field title="Снимок">
@@ -641,7 +698,7 @@ export function Sheet(props: ActionProps) {
             : op.kind === 'notify'
               ? 'Проверить Telegram'
               : op.action === 'backup'
-                ? 'Создать копию'
+                ? op.plan.replicaOf ? 'Обновить реплику' : 'Создать копию'
                 : 'Проверить целостность'
   const form = { ...props, open, busy, execute, dialog: ref }
   return (
@@ -702,7 +759,9 @@ export function Sheet(props: ActionProps) {
                 </p>
                 <p>
                   {op.action === 'backup'
-                    ? 'Будет создана внеплановая копия в хранилище ' + op.plan.repositoryRef + '.'
+                    ? op.plan.replicaOf
+                      ? `Последняя доверенная точка задачи ${op.plan.replicaOf} будет перенесена в ${op.plan.repositoryRef}. Повторного чтения живых данных не будет.`
+                      : 'Будет создана внеплановая копия в хранилище ' + op.plan.repositoryRef + '.'
                     : 'Воркер прочитает всё содержимое репозитория. Это может занять время и увеличить расходы на трафик.'}
                 </p>
               </>

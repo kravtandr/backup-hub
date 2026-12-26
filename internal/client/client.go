@@ -67,7 +67,7 @@ func route(action string, a Args) (request, error) {
 			return request{}, invalid
 		}
 		return read(action + "?before=" + url.QueryEscape(a.Before)), nil
-	case "projects", "status", "capabilities", "policies", "audit":
+	case "projects", "reliability", "summary", "status", "capabilities", "policies", "audit":
 		return read(action), nil
 	case "project-preview", "project-apply":
 		if !model.Name(a.Manifest.Project) {

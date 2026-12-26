@@ -2,9 +2,12 @@ package engine
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,7 +32,18 @@ func TestRealRoundTrip(t *testing.T) {
 	e.Config.Rules[0].MaxBytes = 11
 	run := func(kind string) model.Run { return model.NewRun(p, kind, "manual", time.Now().UTC()) }
 	t.Setenv("RESTIC_PASSWORD_COMMAND", "invalid-should-never-be-inherited")
+	var signals atomic.Int32
+	monitor := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { signals.Add(1); w.WriteHeader(204) }))
+	defer monitor.Close()
+	e.Monitor.HTTP = monitor.Client()
+	e.Config.Rules[0].MonitorFile = filepath.Join(t.TempDir(), "monitor")
+	if err := os.WriteFile(e.Config.Rules[0].MonitorFile, []byte(monitor.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
 	b := e.Execute(ctx, run("backup"))
+	if signals.Load() != 1 || b.MonitorFailed {
+		t.Fatal("missing success signal", b)
+	}
 	if !b.Full() || b.Files != 1 || b.Bytes != 11 {
 		t.Fatalf("backup: %+v", b)
 	}
@@ -44,9 +58,13 @@ func TestRealRoundTrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(c.Sources[0].Path, "proof.txt"), []byte("edited"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	v := e.Execute(ctx, run("verify"))
-	if v.State != "succeeded" {
+	v, ids := e.ExecuteObserved(ctx, run("verify"), nil, nil)
+	if v.State != "succeeded" || len(ids) != 1 || ids[0] != b.SnapshotID {
 		t.Fatalf("verify: %+v", v)
+	}
+	odd, _ := e.ExecuteObserved(ctx, run("backup"), func(model.Run) string { return "BACKUP_SIZE_ANOMALY" }, nil)
+	if odd.Trusted() || !odd.Full() || signals.Load() != 1 {
+		t.Fatal("unexpected signal or discarded anomaly", odd)
 	}
 	d := run("test")
 	d.TargetRef = "sandbox"

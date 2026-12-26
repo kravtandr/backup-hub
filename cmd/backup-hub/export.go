@@ -5,9 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"time"
 
 	"github.com/kravtandr/backup-hub/internal/config"
 	"github.com/kravtandr/backup-hub/internal/hub"
+	"github.com/kravtandr/backup-hub/internal/model"
 	"github.com/kravtandr/backup-hub/internal/store"
 )
 
@@ -58,4 +61,25 @@ func exportState(ctx context.Context, path, output string) (err error) {
 	}
 	// Write the manifest only after SQLite has verified the copy.
 	return config.WriteJSON(filepath.Join(root, "hub.json"), cfg)
+}
+
+func automaticExport(ctx context.Context, h *hub.Hub, configPath string) error {
+	cfg := h.Config.AutoExport
+	if cfg == nil {
+		return nil
+	}
+	return h.ExportDue(ctx, func(ctx context.Context) error {
+		info, err := os.Lstat(cfg.Directory)
+		if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			return errors.New("private export directory required")
+		}
+		var fresh config.Hub
+		if config.Load(configPath, &fresh) != nil || !reflect.DeepEqual(fresh, h.Config) {
+			return errors.New("restart Hub after configuration changes")
+		}
+		name := time.Now().UTC().Format("20060102T150405Z") + "-" + model.ID("state")
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+		defer cancel()
+		return exportState(ctx, configPath, filepath.Join(cfg.Directory, name))
+	})
 }

@@ -73,6 +73,12 @@ func must(t *testing.T, e error) {
 		t.Fatal(e)
 	}
 }
+
+// Integration time advances by days in milliseconds; the host disk is not
+// part of that simulation. Use a stable synthetic volume on every node.
+func testVolume(kind, ref, path string, at time.Time) model.Space {
+	return model.Space{Kind: kind, Ref: ref, At: at, Available: 500, Total: 1000}
+}
 func setup(t *testing.T) *rig {
 	t.Helper()
 	r := &rig{t: t, ctx: t.Context(), now: time.Date(2026, 9, 16, 5, 15, 0, 0, time.UTC), root: filepath.Join(t.TempDir(), "private")}
@@ -85,7 +91,7 @@ func setup(t *testing.T) *rig {
 	must(t, err)
 	t.Cleanup(func() { db.Close() })
 	clock := func() time.Time { return r.now }
-	r.h = &hub.Hub{DB: db, Config: hc, Clock: clock}
+	r.h = &hub.Hub{Disk: testVolume, DB: db, Config: hc, Clock: clock}
 	r.server = httptest.NewUnstartedServer(r.h.Handler(nil))
 	r.server.TLS, err = hc.TLS.Server()
 	must(t, err)
@@ -104,7 +110,7 @@ func setup(t *testing.T) *rig {
 	wd, err := store.Open(wc.DB)
 	must(t, err)
 	r.engine = &recorder{now: &r.now}
-	r.w = &worker.Worker{Config: wc, DB: wd, Client: transport, Engine: r.engine, Clock: clock}
+	r.w = &worker.Worker{Disk: testVolume, Config: wc, DB: wd, Client: transport, Engine: r.engine, Clock: clock}
 	t.Cleanup(func() { r.w.DB.Close() })
 	load("agent/client.json", &r.cfg)
 	r.cfg.URL = r.server.URL
@@ -436,7 +442,7 @@ func TestRecoveryOnAnotherHost(t *testing.T) {
 	defer db.Close()
 	tr, err := cfg.TLS.HTTPClient()
 	must(t, err)
-	spare := worker.Worker{Config: cfg, Client: tr, DB: db, Engine: r.engine, Clock: r.w.Clock}
+	spare := worker.Worker{Disk: testVolume, Config: cfg, Client: tr, DB: db, Engine: r.engine, Clock: r.w.Clock}
 	must(t, spare.Sync(r.ctx))
 	var p model.RestorePreview
 	r.call("restore-preview", client.Args{Restore: model.RestoreRequest{Policy: b.Policy, SnapshotID: b.SnapshotID, WorkerID: reg.ID, TargetRef: "standby"}}, &p)
@@ -475,7 +481,8 @@ func TestMCP(t *testing.T) {
 	defer session.Close()
 	list, err := session.ListTools(ctx, nil)
 	must(t, err)
-	if len(list.Tools) != 15 {
+	t.Run("Skill", func(t *testing.T) { checkSkillTools(t, list.Tools) })
+	if len(list.Tools) != 17 {
 		t.Fatal("missing MCP contracts")
 	}
 	for _, tool := range list.Tools {
@@ -509,6 +516,17 @@ func TestMCP(t *testing.T) {
 	if len(projects.Projects) != 1 || projects.Default != "studio" {
 		t.Fatal("unscoped directory", projects)
 	}
+	var summary struct{ Items []hub.ProjectSummary }
+	call("summary", map[string]any{}, &summary)
+	if len(summary.Items) != 1 || summary.Items[0].Project != projects.Default {
+		t.Fatal("unexpected project summary", summary)
+	}
+	for _, name := range []string{"projects_list", "summary"} {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: map[string]any{"project": "studio"}})
+		if err == nil && !res.IsError {
+			t.Fatalf("%s accepted a project argument for an unscoped call", name)
+		}
+	}
 	var manifest model.ProjectManifest
 	file, err := os.ReadFile("../../examples/backup-hub.json")
 	must(t, err)
@@ -535,9 +553,14 @@ func TestMCP(t *testing.T) {
 	if !run.Full() || run.Project != "studio" {
 		t.Fatal(run)
 	}
+	var health hub.Reliability
+	call("reliability", map[string]any{"project": "studio"}, &health)
+	if len(health.Policies) != 1 || !health.Policies[0].Fresh || health.Policies[0].Age == nil {
+		t.Fatal("missing trusted point", health.Policies)
+	}
 	var restore model.RestorePreview
 	call("restore_preview", map[string]any{"project": "studio", "policy": "documents", "workerId": "worker-one", "targetRef": "sandbox", "snapshotId": run.SnapshotID}, &restore)
-	if restore.Run.Project != "studio" || restore.Run.Kind != "test" {
+	if restore.Run.Project != "studio" || restore.Run.Kind != "test" || restore.Run.ExpiresAt == nil || restore.ID == restore.Run.ID {
 		t.Fatal(restore)
 	}
 	got, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "status", Arguments: map[string]any{"project": "other"}})

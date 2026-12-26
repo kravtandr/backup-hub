@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { api, incidentRows, RequestError, timestamp } from './data'
-import type { Incident, Operation, Overview, Projects, Run } from './data'
+import type { Incident, Operation, Overview, Projects, Run, Reliability, ProjectSummary } from './data'
 import { Icon } from './art'
 import { Sheet } from './dialogs'
 import { Content, pages } from './pages'
@@ -100,7 +100,7 @@ function currentPage(): Page {
   const hash = location.hash.slice(1)
   return Object.hasOwn(pages, hash) ? (hash as Page) : 'overview'
 }
-type View = { data: Overview; list?: Run[]; audit?: Audit[]; incidents?: Incident[]; section: Page; before?: string }
+type View = { reliability?: Reliability; summary?: ProjectSummary[]; data: Overview; list?: Run[]; audit?: Audit[]; incidents?: Incident[]; section: Page; before?: string }
 function App() {
   const [token, setToken] = useState('')
   const [demo, setDemo] = useState(false)
@@ -195,8 +195,11 @@ function App() {
         const list = page === 'snapshots' || page === 'history' ? await call<Run[]>(url) : undefined
         if (list?.some((run) => run.project !== project)) throw new RequestError('PROJECT_MISMATCH')
         const audit = page === 'audit' ? await call<Audit[]>('audit') : undefined
+        const [reliability, summary] = page === 'reliability'
+          ? await Promise.all([call<Reliability>('reliability'), call<ProjectSummary[]>('summary')])
+          : []
         if (active) {
-          setView({ data, list, audit, incidents, section: page, before })
+          setView({ data, list, audit, incidents, reliability, summary, section: page, before })
           setError('')
         }
       } catch (e) {
@@ -309,6 +312,7 @@ function App() {
         {link('history')}
         <div className="group">Система</div>
         {link('agent')}
+        {link('reliability')}
         {link('workers')}
         {link('pulse')}
         {link('alerts')}
@@ -450,6 +454,9 @@ function App() {
               list={list}
               incidents={incidents && incidentRows(data.incidents, incidents, !before)}
               audit={view.audit}
+              reliability={visible ? view.reliability : undefined}
+              summary={visible ? view.summary : undefined}
+              switchProject={switchProject}
             />
           )}
           {!switching && (cursor || before) && (
