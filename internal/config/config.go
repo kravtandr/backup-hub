@@ -33,10 +33,11 @@ type Client struct {
 	TokenFile string `json:"tokenFile"`
 }
 type Actor struct {
-	ID        string `json:"id"`
-	Project   string `json:"project"`
-	Role      string `json:"role"`
-	TokenHash string `json:"tokenHash"`
+	ID        string   `json:"id"`
+	Project   string   `json:"project"`
+	Projects  []string `json:"projects,omitempty"` // additional explicit scopes with the same role
+	Role      string   `json:"role"`
+	TokenHash string   `json:"tokenHash"`
 }
 type Registration struct {
 	ID          string `json:"id"`
@@ -53,7 +54,9 @@ type Telegram struct {
 	SendSuccess bool   `json:"sendSuccess"`
 }
 type Hub struct {
+	connections         []Connection
 	Listen              string         `json:"listen"`
+	ProjectsDir         string         `json:"projectsDir,omitempty"`
 	DB                  string         `json:"db"`
 	TLS                 TLS            `json:"tls"`
 	Actors              []Actor        `json:"actors"`
@@ -159,7 +162,11 @@ func Load(path string, dst any) error {
 	switch c := dst.(type) {
 	case *Hub:
 		resolve(&c.DB)
+		resolve(&c.ProjectsDir)
 		tlsPaths(&c.TLS)
+		if err := c.loadConnections(); err != nil {
+			return err
+		}
 		for i := range c.Telegram {
 			resolve(&c.Telegram[i].TokenFile)
 		}
@@ -251,6 +258,13 @@ func (h *Hub) Validate() error {
 	for _, a := range h.Actors {
 		if !valid(a.ID, a.Project, a.TokenHash) || !slices.Contains([]string{"viewer", "agent", "owner"}, a.Role) {
 			return errors.New("invalid or duplicate actor")
+		}
+		seen := map[string]bool{a.Project: true}
+		for _, project := range a.Projects {
+			if seen[project] || !model.Name(project) {
+				return errors.New("invalid or duplicate project grant")
+			}
+			seen[project] = true
 		}
 	}
 	for _, w := range h.Workers {

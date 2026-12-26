@@ -200,10 +200,14 @@ func Register(caDir, out, project, worker, endpoint string) (Registration, error
 	if err != nil {
 		return Registration{}, err
 	}
-	if err = os.Mkdir(out, 0700); err != nil {
+	return ca.register(out, project, worker, endpoint)
+}
+
+func (ca authority) register(out, project, worker, endpoint string) (Registration, error) {
+	if err := os.Mkdir(out, 0700); err != nil {
 		return Registration{}, err
 	}
-	if err = writeNew(filepath.Join(out, ".gitignore"), []byte("*\n")); err != nil {
+	if err := writeNew(filepath.Join(out, ".gitignore"), []byte("*\n")); err != nil {
 		return Registration{}, err
 	}
 	fp, err := ca.issue(out, worker, "")
@@ -229,7 +233,7 @@ func Init(root, host string, port int, project, worker string) error {
 		return err
 	}
 	dir := func(name string) string { return filepath.Join(root, name) }
-	for _, d := range []string{"authority", "hub", "agent", "owner"} {
+	for _, d := range []string{"authority", "hub", "hub/projects", "agent", "owner"} {
 		if err := os.Mkdir(dir(d), 0700); err != nil {
 			return err
 		}
@@ -241,27 +245,32 @@ func Init(root, host string, port int, project, worker string) error {
 	if _, err = ca.issue(dir("hub"), "hub", host); err != nil {
 		return err
 	}
-	reg, err := Register(dir("authority"), dir("worker"), project, worker, endpoint)
+	reg, err := ca.register(dir("worker"), project, worker, endpoint)
 	if err != nil {
 		return err
 	}
-	h := Hub{Listen: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), DB: "hub.db", TLS: tlsPaths(), Workers: []Registration{reg}, OfflineAfterSeconds: 120, Telegram: []Telegram{}}
+	h := Hub{Listen: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), DB: "hub.db", ProjectsDir: "projects", TLS: tlsPaths(), Workers: []Registration{reg}, OfflineAfterSeconds: 120, Telegram: []Telegram{}}
 	for _, role := range []string{"owner", "agent"} {
-		raw := make([]byte, 32)
-		if _, err = rand.Read(raw); err != nil {
+		hash, err := issueClient(dir(role), endpoint, ca)
+		if err != nil {
 			return err
 		}
-		token := hex.EncodeToString(raw)
-		h.Actors = append(h.Actors, Actor{Role: role, Project: project, ID: role, TokenHash: Hash([]byte(token))})
-		if err = writeCert(filepath.Join(dir(role), "ca.pem"), ca.cert.Raw); err != nil {
-			return err
-		}
-		if err = writeNew(filepath.Join(dir(role), "token"), []byte(token+"\n")); err != nil {
-			return err
-		}
-		if err = WriteJSON(filepath.Join(dir(role), "client.json"), Client{URL: endpoint, TokenFile: "token", CAFile: "ca.pem"}); err != nil {
-			return err
-		}
+		h.Actors = append(h.Actors, Actor{Role: role, Project: project, ID: role, TokenHash: hash})
 	}
 	return WriteJSON(filepath.Join(dir("hub"), "hub.json"), h)
+}
+
+func issueClient(dir, endpoint string, ca authority) (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(raw)
+	if err := writeCert(filepath.Join(dir, "ca.pem"), ca.cert.Raw); err != nil {
+		return "", err
+	}
+	if err := writeNew(filepath.Join(dir, "token"), []byte(token+"\n")); err != nil {
+		return "", err
+	}
+	return Hash([]byte(token)), WriteJSON(filepath.Join(dir, "client.json"), Client{URL: endpoint, TokenFile: "token", CAFile: "ca.pem"})
 }

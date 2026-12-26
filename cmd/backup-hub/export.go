@@ -49,6 +49,12 @@ func exportState(ctx context.Context, path, output string) (err error) {
 	if err = store.Export(ctx, live.DB, filepath.Join(root, cfg.DB)); err != nil {
 		return err
 	}
+	if live.ProjectsDir != "" {
+		cfg.ProjectsDir = "projects"
+		if err = live.ExportConnections(filepath.Join(root, cfg.ProjectsDir)); err != nil {
+			return err
+		}
+	}
 	// Write the manifest only after SQLite has verified the copy.
 	return config.WriteJSON(filepath.Join(root, "hub.json"), cfg)
 }

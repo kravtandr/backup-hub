@@ -35,6 +35,7 @@ const usage = `backup-hub — encrypted backups and isolated restores
 
   demo [--port 8787]                         disposable loopback-only demo
   init --dir DIR [--host HOST] [--port 8443] [--project ID] [--worker ID]
+  project-init --authority DIR --dir NEW_DIR --url HTTPS_URL --project ID --worker ID --agent ID [--owner ID]
   enroll --authority DIR --dir NEW_DIR --url HTTPS_URL --project ID --worker ID
   export-state --config hub.json --dir NEW_DIR    local snapshot of Hub metadata
   hub --config hub.json                      HTTPS control plane
@@ -94,6 +95,27 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return errors.New("unexpected demo arguments")
 		}
 		return demo(ctx, *port, out)
+	}
+	if args[0] == "project-init" {
+		dir := fs.String("dir", "", "new project directory")
+		ca := fs.String("authority", "", "offline issuing directory")
+		url := fs.String("url", "", "Hub https://host:port")
+		project := fs.String("project", "", "new project ID")
+		worker := fs.String("worker", "", "unique worker ID")
+		agent := fs.String("agent", "", "unique agent ID")
+		owner := fs.String("owner", "owner", "existing Hub owner ID")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *dir == "" || *ca == "" || fs.NArg() != 0 {
+			return errors.New(usage)
+		}
+		if err := config.InitProject(*ca, *dir, *url, *project, *worker, *agent, *owner); err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(map[string]string{
+			"project": *project, "registration": *project + ".json", "worker": "worker/worker.json", "agent": "agent/client.json",
+		})
 	}
 	if args[0] == "init" || args[0] == "enroll" {
 		dir := fs.String("dir", "", "new directory to create")

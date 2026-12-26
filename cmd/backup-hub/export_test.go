@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/kravtandr/backup-hub/internal/config"
@@ -46,7 +47,7 @@ func TestExportOfLiveHub(t *testing.T) {
 	if err := config.Load(filepath.Join(out, "hub.json"), &restored); err != nil {
 		t.Fatal(err)
 	}
-	if restored.DB == original.DB || restored.Actors[0] != original.Actors[0] {
+	if restored.DB == original.DB || !reflect.DeepEqual(restored.Actors, original.Actors) || !reflect.DeepEqual(restored.Workers, original.Workers) {
 		t.Fatal("wrong restored manifest")
 	}
 	fi, err := os.Stat(restored.DB)
