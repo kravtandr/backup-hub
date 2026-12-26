@@ -33,6 +33,29 @@ make demo
 
 Демо слушает только loopback и не требует токена в браузере. Любой локальный пользователь машины с доступом к этому порту может управлять демо. Не проксируйте порт наружу. `Ctrl+C` удалит песочницу. Чтобы выбрать другой порт после сборки, используйте `.build/backup-hub demo --port 18787`.
 
+## Docker Compose и k3s
+
+Для локального примера с постоянными данными один раз выполните команды из корня репозитория. Нужны Bash, Docker с BuildKit и Compose v2 или новее. Образ собирает панель и включает CLI, воркер, restic и клиент PostgreSQL 17.
+
+```sh
+docker build -t backup-hub:local .
+bash deploy/init.sh compose
+docker compose --env-file .runtime/compose/compose.env up -d --wait
+docker compose --env-file .runtime/compose/compose.env run --rm -T agent
+```
+
+Настройте доверие к `.runtime/compose/install/agent/ca.pem` в отдельном профиле браузера и откройте [https://127.0.0.1:8443](https://127.0.0.1:8443). В форме входа используйте `agent/token` из этой установки. В примере разрешён доступ к синтетическому файлу. [Как применить контракт проекта, проверить восстановление и заменить тестовое хранилище](docs/containers.md). Держите `authority` офлайн. Для следующих запусков достаточно команды `up`.
+
+Для **k3s** соберите тот же образ, [импортируйте его на каждый подходящий узел](docs/containers.md#k3s) и укажите в `CONTEXT` нужный контекст kubectl. Используйте новый namespace в кластере с `local-path`. Если локальный порт совпадает, сначала остановите Compose.
+
+```sh
+bash deploy/init.sh k3s
+bash deploy/k3s/install.sh "$CONTEXT" backup-hub
+kubectl --context "$CONTEXT" -n backup-hub port-forward --address 127.0.0.1 service/backup-hub 8443:8443
+```
+
+Используйте тот же URL и данные для входа из `.runtime/k3s/install`. Установщик создаёт три PVC и сервис ClusterIP. При потере узла можно потерять и тестовый репозиторий. Для реальных данных сначала подключите независимое хранилище.
+
 ## Отдельные процессы и постоянное состояние
 
 Пример для разработки запускается из корня репозитория. После `make setup` выполните один раз следующие команды.
@@ -128,6 +151,8 @@ bhctl --project studio project-preview examples/backup-hub.json
 | `make test` | Go с детектором гонок, Node, реальный restic и изолированные испытания |
 | `make test-storage` | HTTPS rest-server, изоляция пользователей, запрет удаления и восстановление |
 | `make test-postgres` | PostgreSQL в одноразовом контейнере без сети, аварийное восстановление, прерванный дамп и заполненный том |
-| `make verify` | Статические проверки, полные тесты, сборка, запуск примера и восстановление со второго воркера после остановки первого |
+| `make test-compose` | Сборка образа, бэкап проекта, пересоздание контейнеров и восстановление во временном проекте Compose |
+| `make test-k3s` | Та же проверка в одноразовом кластере k3s. Нужны k3d и kubectl, выполняется отдельно от CI |
+| `make verify` | Статические проверки, полные тесты, сборка, демо, восстановление на резервном воркере и проверка Compose |
 
 Проверка GitHub Actions `verify` повторяет `make setup` и `make verify` для pull request и push в `main` и `release/**`. Правила работы в [AGENTS.md](AGENTS.md), статус окружений в [DEPLOYMENT.md](DEPLOYMENT.md).

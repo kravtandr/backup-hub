@@ -1,0 +1,71 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: backup-hub
+spec:
+  type: ClusterIP
+  selector: {app: backup-hub}
+  ports:
+    - {name: https, port: 8443, targetPort: https}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backup-hub
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: backup-hub}
+  template:
+    metadata:
+      labels: {app: backup-hub}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: hub
+          image: backup-hub:local
+          imagePullPolicy: Never
+          args: ["from-secret", "hub"]
+          ports:
+            - {name: https, containerPort: 8443}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {memory: 256Mi}
+          readinessProbe:
+            exec:
+              command: ["curl", "-fsS", "--cacert", "/config/ca.pem", "https://127.0.0.1:8443/healthz"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: {scheme: HTTPS, path: /healthz, port: https}
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: projects, mountPath: /projects, readOnly: true}
+            - {name: state, mountPath: /state}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: config
+          secret: {secretName: backup-hub, defaultMode: 0440}
+        - name: projects
+          secret: {secretName: backup-projects, defaultMode: 0440}
+        - name: state
+          persistentVolumeClaim: {claimName: backup-hub-state}
+        - name: tmp
+          emptyDir: {medium: Memory, sizeLimit: 16Mi}

@@ -24,7 +24,8 @@ Keep permanent rules and commands here. Load only the context needed.
 
 - Read `README.md` or `README.ru.md` for setup and development,
   `docs/architecture/backup-hub-v0.2.md` and `docs/adr/` for design decisions,
-  `docs/operations.md` for infrastructure, and `docs/recovery.md` for restore drills.
+  `docs/operations.md` for infrastructure, `docs/containers.md` for Docker Compose
+  and k3s, and `docs/recovery.md` for restore drills.
   Read `DEPLOYMENT.md` before deploying.
 - Use the `backup-hub` skill in `skills/backup-hub/SKILL.md` for backup operations.
   Read `skills/backup-hub/references/secure-vps.md` only for VPS setup or review.
@@ -35,7 +36,7 @@ Keep permanent rules and commands here. Load only the context needed.
 | Gate | Configuration | Command or control | Scope | Rationale |
 | --- | --- | --- | --- | --- |
 | Setup | REQUIRED | `make setup` | clean checkout | Install verified local tools and locked dependencies |
-| Verification procedure | REQUIRED | `make verify` | whole project | Run lint, full tests, build and the packaged standby restore test in order |
+| Verification procedure | REQUIRED | `make verify` | whole project | Run lint, full tests, build, packaged standby restore and Docker Compose recovery in order |
 | Lint/static analysis | REQUIRED | `make lint` | Go and console | Check formatting, go vet and TypeScript |
 | Fast tests | REQUIRED | `make test-fast` | whole project | Short Go suite and Node tests without external services |
 | Full tests | REQUIRED | `make test` | whole project | Race checks, real restic, TLS storage isolation and PostgreSQL in Docker |
@@ -46,6 +47,8 @@ Keep permanent rules and commands here. Load only the context needed.
 
 Install the native hook with `make hooks` after `make setup`. The installer
 preserves an existing hooks manager. See `README.md` for prerequisites.
+Use `make test-compose` for the isolated Compose drill. For k3s changes,
+`make test-k3s` uses k3d and kubectl with a temporary kubeconfig and cluster.
 The external main branch rule is an owner's repository setting.
 
 Run `REQUIRED` commands exactly as written. `N/A` means inapplicable;

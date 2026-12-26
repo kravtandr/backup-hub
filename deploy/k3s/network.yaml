@@ -1,0 +1,24 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backup-hub-ingress
+spec:
+  podSelector:
+    matchLabels: {app: backup-hub}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: backup-worker}
+      ports:
+        - {port: 8443, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backup-worker-ingress
+spec:
+  podSelector:
+    matchLabels: {app: backup-worker}
+  policyTypes: [Ingress]
+  ingress: []

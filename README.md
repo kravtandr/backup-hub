@@ -33,6 +33,29 @@ Open [127.0.0.1:8787](http://127.0.0.1:8787). The demo creates temporary keys an
 
 The demo listens on loopback only and requires no browser token. Anyone on the machine who can reach that port can control the demo. Never expose this port through a proxy. Press `Ctrl+C` to remove the sandbox. To choose a different port after building, run `.build/backup-hub demo --port 18787`.
 
+## Docker Compose and k3s
+
+For a persistent local example, run these commands once from the repository root with Bash, Docker BuildKit and Compose v2 or newer. The image builds the console and includes the CLI, worker, restic and PostgreSQL 17 client.
+
+```sh
+docker build -t backup-hub:local .
+bash deploy/init.sh compose
+docker compose --env-file .runtime/compose/compose.env up -d --wait
+docker compose --env-file .runtime/compose/compose.env run --rm -T agent
+```
+
+Open [https://127.0.0.1:8443](https://127.0.0.1:8443) after trusting `.runtime/compose/install/agent/ca.pem` in a dedicated browser profile. Use `agent/token` from that installation in the sign-in form. The example grants access to a synthetic file. [Apply the project contract, verify a restore and replace the sample storage](docs/containers.md). Keep `authority` offline. For subsequent starts, use only the `up` command.
+
+For **k3s**, build the same image, [import it on each eligible node](docs/containers.md#k3s) and set `CONTEXT` to the intended kubectl context. Use a fresh namespace on a cluster with `local-path`. Stop Compose first if using the same local port.
+
+```sh
+bash deploy/init.sh k3s
+bash deploy/k3s/install.sh "$CONTEXT" backup-hub
+kubectl --context "$CONTEXT" -n backup-hub port-forward --address 127.0.0.1 service/backup-hub 8443:8443
+```
+
+Use the same URL with the credentials from `.runtime/k3s/install`. The installer creates three PVCs and a ClusterIP service. The sample repository shares the node's failure domain. Use independent storage before relying on it for real data.
+
 ## Separate processes and persistent state
 
 Run this development example from the repository root. After `make setup`, run the following commands once.
@@ -128,6 +151,8 @@ The repository includes the [backup-hub skill](skills/backup-hub/SKILL.md). For 
 | `make test` | Go race detector, Node, real restic and isolated integration tests |
 | `make test-storage` | HTTPS rest-server, user isolation, deletion denial and restore |
 | `make test-postgres` | Disposable offline PostgreSQL container, emergency recovery, interrupted dump and full volume |
-| `make verify` | Static checks, full tests, build, running the example and restoring through a second worker after stopping the first |
+| `make test-compose` | Image build, project backup, container replacement and recovery in a temporary Compose project |
+| `make test-k3s` | Same drill on a disposable k3s cluster. Requires k3d and kubectl, runs separately from CI |
+| `make verify` | Static checks, full tests, build, demo, standby restore and the Compose drill |
 
 The GitHub Actions `verify` job runs `make setup` and `make verify` for pull requests and pushes to `main` and `release/**`. See [AGENTS.md](AGENTS.md) for project rules and [DEPLOYMENT.md](DEPLOYMENT.md) for environment status.

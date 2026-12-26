@@ -6,7 +6,7 @@ export GOTOOLCHAIN := local
 export GOFLAGS := -mod=readonly
 .DEFAULT_GOAL := build
 
-.PHONY: setup lint test-fast test test-storage test-postgres build verify demo hooks
+.PHONY: setup lint test-fast test test-storage test-postgres test-compose test-k3s build verify demo hooks
 
 setup:
 	bash scripts/tools.sh
@@ -35,6 +35,12 @@ test-storage:
 test-postgres:
 	bash scripts/test-postgres.sh
 
+test-compose: build
+	BH_TEST_DRIVER=compose node --test scripts/containers.test.mjs
+
+test-k3s: build
+	BH_TEST_DRIVER=k3s node --test scripts/containers.test.mjs
+
 build:
 	npm --prefix web run build
 	mkdir -p .build
@@ -45,6 +51,7 @@ verify:
 	$(MAKE) test
 	$(MAKE) build
 	node --test scripts/smoke.test.mjs
+	BH_TEST_DRIVER=compose node --test scripts/containers.test.mjs
 
 demo: build
 	.build/backup-hub demo
