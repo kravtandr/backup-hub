@@ -1,0 +1,14 @@
+{
+  "apiVersion": "backup-hub/v1",
+  "project": "studio",
+  "name": "documents",
+  "sourceRef": "documents",
+  "repositoryRef": "vault",
+  "interval": "PT6H",
+  "maxRecoveryPointAge": "PT8H",
+  "retentionRef": "keep-30d",
+  "restoreTest": {
+    "targetRef": "sandbox",
+    "interval": "P7D"
+  }
+}

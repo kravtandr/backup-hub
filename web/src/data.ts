@@ -1,0 +1,281 @@
+export type Target = { ref: string; purpose: 'recovery' | 'test' }
+export type Grant = {
+  sourceRef: string
+  sourceKind: 'files' | 'postgres'
+  repositoryRef: string
+  repositoryId: string
+  backend: string
+  protection: string
+  retentionRef: string
+  targets: Target[]
+  minInterval: string
+  minTestInterval: string
+  maxBytes?: number
+  restoreOnly: boolean
+  monitored: boolean
+}
+export type Worker = { workerId: string; project: string; grants: Grant[]; lastSeen: string }
+export type Policy = {
+  apiVersion: 'backup-hub/v1'
+  project: string
+  name: string
+  sourceRef: string
+  repositoryRef: string
+  interval: string
+  maxRecoveryPointAge: string
+  retentionRef: string
+  restoreTest?: { targetRef: string; interval: string }
+}
+export type Plan = Policy & {
+  revision: number
+  ackRevision: number
+  workerId: string
+  sourceKind: Grant['sourceKind']
+  repositoryId: string
+  createdAt: string
+  updatedAt: string
+}
+export type Run = {
+  id: string
+  policy: string
+  revision: number
+  sourceRef: string
+  workerId: string
+  repositoryRef: string
+  repositoryId: string
+  kind: 'backup' | 'verify' | 'test' | 'restore'
+  trigger: string
+  requestedAt: string
+  state: 'queued' | 'running' | 'failed' | 'succeeded' | 'unknown' | 'partial'
+  files: number
+  bytes: number
+  startedAt?: string
+  finishedAt?: string
+  dataAt?: string
+  snapshotId?: string
+  code?: string
+  targetRef?: string
+}
+export type Incident = {
+  id: string
+  kind: string
+  subject: string
+  code: string
+  opened: string
+  closed?: string
+  delivery: string
+  runId?: string
+  count: number
+}
+export type Overview = {
+  now: string
+  project: string
+  actor: string
+  role: 'owner' | 'agent' | 'viewer'
+  workers: Worker[]
+  policies: Plan[]
+  latest: Record<string, Partial<Record<Run['kind'], Run>>>
+  runs: Run[]
+  incidents: Incident[]
+  offlineAfterSeconds: number
+  notifications: { configured: boolean; id?: string; last?: { state?: string; code?: string; at?: string } }
+}
+export type Preview = { id: string; run: Run & { expiresAt: string }; dataLossWindowSeconds: number }
+export type PolicyPreview = { changed: boolean; next: Plan; previous?: Plan; expectedRevision: number }
+export type Operation =
+  | { kind: 'execute'; plan: Plan; action: 'backup' | 'verify' }
+  | { kind: 'policy'; plan?: Plan }
+  | { kind: 'restore'; snapshot: Run }
+  | { kind: 'run'; run: Run }
+  | { kind: 'detail'; plan: Plan }
+  | { kind: 'notify' }
+
+export function period(s: string) {
+  const m = /^P(?:(\d+)D|T(\d+)([HMS]))$/.exec(s)
+  if (!m) return NaN
+  return m[1] ? Number(m[1]) * 86400 : Number(m[2]) * ({ H: 3600, M: 60, S: 1 }[m[3]] ?? NaN)
+}
+export function span(s: number) {
+  if (!Number.isFinite(s) || s < 0) return '—'
+  if (s >= 86400)
+    return (
+      Math.floor(s / 86400) + ' дн.' + (s % 86400 >= 3600 ? ' ' + Math.floor((s % 86400) / 3600) + ' ч' : '')
+    )
+  if (s >= 3600)
+    return Math.floor(s / 3600) + ' ч' + (s % 3600 >= 60 ? ' ' + Math.floor((s % 3600) / 60) + ' мин' : '')
+  if (s >= 60) return Math.floor(s / 60) + ' мин'
+  return Math.floor(s) + ' с'
+}
+export function size(b: number) {
+  if (!Number.isFinite(b) || b < 0) return '—'
+  const u = ['Б', 'КиБ', 'МиБ', 'ГиБ', 'ТиБ', 'ПиБ']
+  let i = 0
+  while (b >= 1024 && i < u.length - 1) {
+    i++
+    b /= 1024
+  }
+  return b.toLocaleString('ru-RU', { maximumFractionDigits: 1 }) + ' ' + u[i]
+}
+export function timestamp(s?: string) {
+  if (!s || !Number.isFinite(Date.parse(s))) return '—'
+  return new Date(s).toLocaleString('ru-RU', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+}
+export function age(now: string, s?: string) {
+  if (!s) return 'Нет данных'
+  const delta = (Date.parse(now) - Date.parse(s)) / 1000
+  return delta < -5 ? 'Часы расходятся' : delta < 60 ? 'Только что' : span(delta) + ' назад'
+}
+export function freshness(state: Overview, p: Plan) {
+  const backup = state.latest[p.name]?.backup
+  if (!backup?.dataAt || backup.state !== 'succeeded' || !backup.snapshotId) return 'missing'
+  const age = (Date.parse(state.now) - Date.parse(backup.dataAt)) / 1000
+  return age >= -5 && age <= period(p.maxRecoveryPointAge) ? 'fresh' : 'stale'
+}
+export function workerOnline(state: Overview, w: Worker) {
+  const diff = Date.parse(state.now) - Date.parse(w.lastSeen)
+  return diff >= -5000 && diff <= state.offlineAfterSeconds * 1000
+}
+export function taskStatus(data: Overview, plan: Plan) {
+  const worker = data.workers.find((w) => w.workerId === plan.workerId)
+  const online = !!worker && workerOnline(data, worker)
+  const pending = plan.revision !== plan.ackRevision
+  const fresh = freshness(data, plan)
+  const incident = data.incidents.some((i) => !i.closed && i.kind !== 'worker' && i.subject === plan.name)
+  const activeRun = data.runs.find(
+    (r) => r.policy === plan.name && r.kind === 'backup' && (r.state === 'queued' || r.state === 'running'),
+  )
+  return {
+    pending,
+    online,
+    activeRun,
+    incident,
+    fresh,
+    attention: pending || !online || incident || fresh !== 'fresh',
+  }
+}
+export function elapsed(run: Run) {
+  if (!run.startedAt || !run.finishedAt) return '—'
+  const seconds = (Date.parse(run.finishedAt) - Date.parse(run.startedAt)) / 1000
+  if (seconds < 0 || !Number.isFinite(seconds)) return '—'
+  return seconds < 1 ? '< 1 с' : span(seconds)
+}
+export function tested(state: Overview, p: Plan) {
+  const latest = state.latest[p.name]
+  return (
+    !!latest?.backup?.snapshotId &&
+    latest.test?.state === 'succeeded' &&
+    latest.test.snapshotId === latest.backup.snapshotId &&
+    latest.test.repositoryId === latest.backup.repositoryId
+  )
+}
+export function choices(state: Overview, r: Run) {
+  const policy = state.policies?.find((p) => p.name === r.policy)
+  return state.workers.flatMap((w) =>
+    w.grants.flatMap((g) =>
+      (!policy || g.sourceKind === policy.sourceKind) &&
+      g.sourceRef === r.sourceRef &&
+      g.repositoryId === r.repositoryId &&
+      g.repositoryRef === r.repositoryRef
+        ? g.targets.map((t) => ({ ...t, workerId: w.workerId, online: workerOnline(state, w) }))
+        : [],
+    ),
+  )
+}
+export const kinds = {
+  backup: 'Резервная копия',
+  test: 'Пробное восстановление',
+  restore: 'Восстановление',
+  verify: 'Проверка целостности',
+}
+export const states = {
+  queued: 'В очереди',
+  running: 'Выполняется',
+  succeeded: 'Успешно',
+  failed: 'Ошибка',
+  partial: 'Неполная копия',
+  unknown: 'Нужна проверка',
+}
+export const descriptions: Record<string, string> = {
+  INVALID_NAME: 'Используйте строчные латинские буквы, цифры, точку, дефис и подчёркивание.',
+  INVALID_INTERVAL: 'Проверьте минимальный интервал и допустимый возраст копии.',
+  STALE_REVISION: 'Задача уже изменена. Откройте её заново.',
+  IMMUTABLE_BINDING: 'Нельзя изменить привязку существующей задачи.',
+  FORBIDDEN: 'Для этой операции нет разрешения.',
+  POLICY_NOT_ALLOWED: 'Воркер не разрешает такую политику.',
+  WAITING_FOR_WORKER: 'Воркер ещё не подтвердил настройки задачи.',
+  INCOMPLETE_SNAPSHOT: 'Часть файлов не прочитана. Снимок исключён из восстановления.',
+  REPOSITORY_MISMATCH: 'Хранилище не совпало с зарегистрированным. Проверьте том.',
+  STORAGE_FULL: 'В хранилище недостаточно места.',
+  BACKUP_TOO_LARGE: 'Размер данных превышает лимит воркера. Проверьте состав источника.',
+  STAGING_CLEANUP_FAILED: 'Проверьте временные файлы на воркере. Автоматическая очистка не удалась.',
+  INVALID_SNAPSHOT: 'Снимок не найден или его метаданные не соответствуют задаче.',
+  SOURCE_UNAVAILABLE: 'Источник недоступен. Проверьте путь, права и монтирование.',
+  REPOSITORY_UNAVAILABLE: 'Хранилище недоступно. Проверьте адрес, том и подключение.',
+  INTEGRITY_CHECK_FAILED: 'Проверка хранилища не прошла. Приостановите очистку и проверьте вторую копию.',
+  RESTORE_CHECK_FAILED: 'Не удалось подтвердить ожидаемое содержимое восстановленной копии.',
+  OUTCOME_UNKNOWN: 'Операция прервалась. Сверьте журнал и состояние цели перед повтором.',
+  EXPORT_FAILED: 'Не удалось завершить экспорт базы. Предыдущие полные копии сохранены.',
+  IMPORT_FAILED: 'Ошибка импорта. Проверьте целевую базу, роли и расширения.',
+  REPOSITORY_LOCKED: 'Хранилище занято другой операцией.',
+  WORKER_OFFLINE: 'Воркер перестал выходить на связь.',
+  RECOVERY_POINT_TOO_OLD: 'Время последней полной копии превышает допустимый возраст.',
+  REQUIRED_FILE_MISSING: 'Нет обязательного файла. Проверьте источник и монтирование.',
+  TEST_OVERDUE: 'Пробное восстановление просрочено.',
+  WORKER_REJECTED_POLICY: 'Локальные разрешения воркера изменились.',
+  MONITOR_UNREACHABLE: 'Не удалось сообщить монитору об успешной копии.',
+  TEST_NOT_ALLOWED: 'Не подходит цель или интервал пробного восстановления.',
+  TARGET_NOT_EMPTY: 'Цель занята. Существующие данные оставлены без изменений.',
+  INVALID_CREDENTIALS: 'Проверьте доступ к файлу секрета на сервере.',
+  SNAPSHOT_NEEDS_REVIEW: 'После прерывания найден снимок. Требуется проверка оператора.',
+  ALREADY_RUNNING: 'Такая операция уже выполняется.',
+  TOO_FREQUENT: 'Подождите перед следующим запуском.',
+  EXPIRED: 'Срок плана истёк. Сформируйте новый план.',
+  NOT_FOUND: 'Объект не найден в этом проекте.',
+  UNAUTHORIZED: 'Проверьте токен доступа.',
+  NETWORK: 'Панель недоступна. Проверьте подключение.',
+  TEST_CLEANUP_FAILED: 'Проверьте оставшуюся тестовую базу на воркере.',
+}
+export class RequestError extends Error {
+  code: string
+  constructor(code: string) {
+    super(descriptions[code] || 'Код ошибки ' + code)
+    this.code = code
+  }
+}
+export type API = <T>(
+  path: string,
+  method?: string,
+  body?: unknown,
+  headers?: Record<string, string>,
+) => Promise<T>
+export function api(token: string, onDemo: () => void): API {
+  return async <T>(path: string, method = 'GET', body?: unknown, headers?: Record<string, string>) => {
+    const res = await fetch('/v1/' + path, {
+      method,
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(15000),
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Backup-Hub': 'console',
+        ...(token ? { Authorization: 'Bearer ' + token } : {}),
+        ...headers,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }).catch(() => {
+      throw new RequestError('NETWORK')
+    })
+    if (res.headers.get('X-Backup-Hub-Demo') === '1') onDemo()
+    const value = await res.json().catch(() => {
+      throw new RequestError('NETWORK')
+    })
+    if (!res.ok) throw new RequestError(value.code || 'NETWORK')
+    return value as T
+  }
+}

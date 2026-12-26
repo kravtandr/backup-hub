@@ -1,0 +1,361 @@
+package hub
+
+import (
+	"cmp"
+	"reflect"
+	"slices"
+	"time"
+
+	"github.com/kravtandr/backup-hub/internal/model"
+	"github.com/kravtandr/backup-hub/internal/store"
+)
+
+func (c *call) inventories() []model.Inventory {
+	list := store.List[model.Inventory](c.tx, "inventory", c.key(""))
+	return slices.DeleteFunc(list, func(i model.Inventory) bool {
+		for _, reg := range c.h.Config.Workers {
+			if reg.ID == i.WorkerID && reg.Project == i.Project {
+				return false
+			}
+		}
+		return true
+	})
+}
+func (c *call) capabilities() (any, error) {
+	actions := []string{"backup", "verify", "test", "restore"}
+	if c.actor.Role == "viewer" {
+		actions = []string{}
+	}
+	return map[string]any{"version": model.Version, "project": c.actor.Project, "actor": c.actor.ID, "role": c.actor.Role,
+		"workers": c.inventories(), "actions": actions}, nil
+}
+func (c *call) status() (any, error) {
+	runs := c.recent("timeline", "", "", 100)
+	policies := store.List[model.Plan](c.tx, "plans", c.key(""))
+	summary := map[string]map[string]model.Run{}
+	for _, plan := range policies {
+		latest := map[string]model.Run{}
+		for _, kind := range []string{"backup", "verify", "test", "restore"} {
+			var v model.Run
+			if c.tx.Get("success", c.key(plan.Name+"/"+kind), &v) {
+				latest[kind] = v
+			}
+		}
+		summary[plan.Name] = latest
+	}
+	channel := map[string]any{"configured": false}
+	if profile, ok := c.h.profile(c.actor.Project); ok {
+		var last DeliveryStatus
+		c.tx.Get("delivery", c.actor.Project, &last)
+		channel = map[string]any{"configured": true, "id": profile.ID, "last": last}
+	}
+	return map[string]any{"now": c.now, "project": c.actor.Project, "actor": c.actor.ID, "role": c.actor.Role,
+		"policies": policies, "runs": runs, "latest": summary, "workers": c.inventories(), "incidents": c.incidents(), "notifications": channel, "offlineAfterSeconds": c.h.Config.OfflineAfterSeconds}, nil
+}
+
+func (c *call) policy(apply bool) (any, error) {
+	var p model.Policy
+	if err := c.decode(&p); err != nil {
+		return nil, err
+	}
+	if p.Project != c.actor.Project || apply && (c.req.PathValue("project") != p.Project || c.req.PathValue("name") != p.Name) {
+		return nil, denied
+	}
+	if !model.Name(p.Name) {
+		return nil, bad("INVALID_NAME")
+	}
+	var prev model.Plan
+	exists := c.tx.Get("plans", c.key(p.Name), &prev)
+	var host string
+	var choice model.Grant
+	for _, inv := range c.inventories() {
+		for _, g := range inv.Grants {
+			if g.SourceRef == p.SourceRef && g.RepositoryRef == p.RepositoryRef && !g.RestoreOnly {
+				if host != "" {
+					return nil, conflict("AMBIGUOUS_SOURCE")
+				}
+				host = inv.WorkerID
+				choice = g
+			}
+		}
+	}
+	if host == "" {
+		return nil, denied
+	}
+	if e := choice.Allows(p); e != nil {
+		return nil, bad(e.Error())
+	}
+	if exists && (prev.WorkerID != host || prev.SourceKind != choice.SourceKind || prev.SourceRef != p.SourceRef || prev.RepositoryRef != p.RepositoryRef || prev.RepositoryID != choice.RepositoryID || prev.RetentionRef != p.RetentionRef) {
+		return nil, conflict("IMMUTABLE_BINDING")
+	}
+	if exists && c.actor.Role != "owner" && (model.Period(p.Interval) > model.Period(prev.Interval) || model.Period(p.MaxRecoveryPointAge) > model.Period(prev.MaxRecoveryPointAge) || prev.RestoreTest != nil && (p.RestoreTest == nil || model.Period(p.RestoreTest.Interval) > model.Period(prev.RestoreTest.Interval))) {
+		return nil, denied
+	}
+	for _, other := range store.List[model.Plan](c.tx, "plans", c.key("")) {
+		if other.Name != p.Name && other.SourceRef == p.SourceRef && other.RepositoryRef == p.RepositoryRef {
+			return nil, conflict("DUPLICATE_SOURCE")
+		}
+	}
+	plan := prev
+	changed := !exists || !reflect.DeepEqual(prev.Policy, p)
+	if changed {
+		plan.Policy = p
+		plan.SourceKind = choice.SourceKind
+		plan.Revision++
+		plan.WorkerID = host
+		plan.RepositoryID = choice.RepositoryID
+		plan.UpdatedAt = c.now
+		if !exists {
+			plan.CreatedAt = c.now
+		}
+	}
+	if !apply {
+		var old *model.Plan
+		if exists {
+			old = &prev
+		}
+		return map[string]any{"changed": changed, "previous": old, "next": plan, "expectedRevision": prev.Revision}, nil
+	}
+	if !changed {
+		return prev, nil
+	}
+	rev, err := expectedRevision(c.req.Header.Get("If-Match"))
+	if err != nil {
+		return nil, err
+	}
+	if rev != prev.Revision {
+		return nil, conflict("STALE_REVISION")
+	}
+	c.tx.Put("plans", c.key(p.Name), plan)
+	c.audit("policy.apply", p.Name, "accepted")
+	return plan, nil
+}
+
+func (c *call) recent(bucket, policy, before string, limit int) []model.Run {
+	prefix := c.key("")
+	if policy != "" {
+		prefix += policy + "/"
+		bucket += "-policy"
+	}
+	if before != "" {
+		before = prefix + before
+	}
+	ids := store.PageUntil[string](c.tx, bucket, prefix, before, true, limit)
+	out := make([]model.Run, 0, len(ids))
+	for _, id := range ids {
+		var r model.Run
+		if c.tx.Get("runs", c.key(id), &r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (c *call) runList(snapshots bool) (any, error) {
+	policy := c.req.URL.Query().Get("policy")
+	if policy != "" && !model.Name(policy) {
+		return nil, bad("INVALID_NAME")
+	}
+	bucket := "timeline"
+	if snapshots {
+		bucket = "confirmed"
+	}
+	before := ""
+	if id := c.req.URL.Query().Get("before"); id != "" {
+		var r model.Run
+		if !model.RunID(id) || !c.tx.Get("runs", c.key(id), &r) || policy != "" && r.Policy != policy || snapshots && !r.Full() {
+			return nil, missing
+		}
+		before = timelineKey(r)
+	}
+	return c.recent(bucket, policy, before, 500), nil
+}
+func timelineKey(r model.Run) string {
+	// A fixed-width fraction preserves chronology for entries in one second.
+	return r.RequestedAt.UTC().Format("20060102T150405.000000000Z") + "/" + r.ID
+}
+
+func (c *call) saveRun(r model.Run) {
+	c.tx.Put("runs", r.Key(), r)
+	timestamp := timelineKey(r)
+	c.tx.Put("timeline", c.key(timestamp), r.ID)
+	c.tx.Put("timeline-policy", c.key(r.Policy+"/"+timestamp), r.ID)
+	if r.Full() {
+		c.tx.Put("confirmed", c.key(timestamp), r.ID)
+		c.tx.Put("confirmed-policy", c.key(r.Policy+"/"+timestamp), r.ID)
+		c.tx.Put("snapshots", c.key(r.Policy+"/"+r.SnapshotID), r.ID)
+	}
+	if r.Final() || r.State == "running" {
+		c.tx.Delete("commands", c.key(r.WorkerID+"/"+r.ID))
+	}
+	if r.State == "queued" {
+		c.tx.Put("commands", c.key(r.WorkerID+"/"+r.ID), r)
+	}
+}
+
+func (c *call) launch() (any, error) {
+	var body model.RunRequest
+	if err := c.decode(&body); err != nil {
+		return nil, err
+	}
+	if body.Kind != "backup" && body.Kind != "verify" {
+		return nil, bad("INVALID_KIND")
+	}
+	key := c.req.Header.Get("Idempotency-Key")
+	if !model.Name(key) {
+		return nil, bad("IDEMPOTENCY_KEY_REQUIRED")
+	}
+	binding := c.key(c.actor.ID + "/" + key)
+	var prevID string
+	if c.tx.Get("requests", binding, &prevID) {
+		var prev model.Run
+		if !c.tx.Get("runs", c.key(prevID), &prev) || prev.Policy != body.Policy || prev.Kind != body.Kind {
+			return nil, conflict("KEY_REUSED")
+		}
+		return prev, nil
+	}
+	var plan model.Plan
+	if !c.tx.Get("plans", c.key(body.Policy), &plan) {
+		return nil, missing
+	}
+	if plan.Revision != plan.AckRevision {
+		return nil, conflict("WAITING_FOR_WORKER")
+	}
+	r := model.NewRun(plan, body.Kind, "manual", c.now)
+	if err := c.admit(r); err != nil {
+		return nil, err
+	}
+	c.tx.Put("requests", binding, r.ID)
+	c.saveRun(r)
+	c.audit("run."+r.Kind, r.Policy, r.ID)
+	return r, nil
+}
+
+func (c *call) admit(r model.Run) error {
+	key := c.key(r.Policy + "/" + r.Kind)
+	var last string
+	var v model.Run
+	if c.tx.Get("last-request", key, &last) && c.tx.Get("runs", c.key(last), &v) {
+		if !v.Final() {
+			return conflict("ALREADY_RUNNING")
+		}
+		if c.now.Sub(v.RequestedAt) < 10*time.Second {
+			return fault{429, "TOO_FREQUENT"}
+		}
+	}
+	c.tx.Put("last-request", key, r.ID)
+	return nil
+}
+
+func (c *call) target(p model.Plan, worker, ref string) (model.Target, error) {
+	for _, w := range c.inventories() {
+		if w.WorkerID != worker {
+			continue
+		}
+		for _, g := range w.Grants {
+			if g.SourceKind != p.SourceKind || g.SourceRef != p.SourceRef || g.RepositoryRef != p.RepositoryRef || g.RepositoryID != p.RepositoryID {
+				continue
+			}
+			for _, t := range g.Targets {
+				if t.Ref == ref {
+					return t, nil
+				}
+			}
+		}
+	}
+	return model.Target{}, denied
+}
+func (c *call) previewRestore() (any, error) {
+	var in model.RestoreRequest
+	if err := c.decode(&in); err != nil {
+		return nil, err
+	}
+	var p model.Plan
+	var snap model.Run
+	var id string
+	if !model.Name(in.Policy) || !model.Digest(in.SnapshotID) || !c.tx.Get("plans", c.key(in.Policy), &p) ||
+		!c.tx.Get("snapshots", c.key(in.Policy+"/"+in.SnapshotID), &id) || !c.tx.Get("runs", c.key(id), &snap) || !snap.Full() || !snap.Matches(p) {
+		return nil, missing
+	}
+	target, err := c.target(p, in.WorkerID, in.TargetRef)
+	if err != nil {
+		return nil, err
+	}
+	kind := "restore"
+	if target.Purpose == "test" {
+		kind = "test"
+	}
+	run := model.NewRun(p, kind, "manual", c.now)
+	expires := c.now.Add(15 * time.Minute)
+	run.ExpiresAt = &expires
+	run.WorkerID = in.WorkerID
+	run.SnapshotID = snap.SnapshotID
+	run.DataAt = snap.DataAt
+	run.Files = snap.Files
+	run.Bytes = snap.Bytes
+	run.TargetRef = in.TargetRef
+	plan := model.RestorePreview{ID: model.ID("restore"), Actor: c.actor.ID, Run: run, Isolated: true, DataLossWindowSeconds: max(0, int64(c.now.Sub(*snap.DataAt)/time.Second))}
+	c.tx.Put("previews", c.key(plan.ID), plan)
+	c.audit("restore.preview", p.Name, plan.ID)
+	return plan, nil
+}
+
+func (c *call) restore() (any, error) {
+	if len(c.body) > 0 {
+		var empty struct{}
+		if err := c.decode(&empty); err != nil {
+			return nil, err
+		}
+	}
+	var plan model.RestorePreview
+	if !c.tx.Get("previews", c.key(c.req.PathValue("id")), &plan) || plan.Actor != c.actor.ID {
+		return nil, missing
+	}
+	if plan.Executed {
+		var saved model.Run
+		if !c.tx.Get("runs", plan.Run.Key(), &saved) {
+			return nil, missing
+		}
+		return saved, nil
+	}
+	r := plan.Run
+	if r.ExpiresAt == nil || !r.ExpiresAt.After(c.now) {
+		return nil, conflict("EXPIRED")
+	}
+	var current model.Plan
+	if !c.tx.Get("plans", c.key(r.Policy), &current) || current.Revision != r.Revision || !r.Matches(current) {
+		return nil, conflict("STALE_REVISION")
+	}
+	dest, err := c.target(current, r.WorkerID, r.TargetRef)
+	if err != nil || (r.Kind == "test") != (dest.Purpose == "test") {
+		return nil, denied
+	}
+	if err := c.admit(r); err != nil {
+		return nil, err
+	}
+	plan.Executed = true
+	c.tx.Put("previews", c.key(plan.ID), plan)
+	c.saveRun(r)
+	c.audit("restore.execute", r.Policy, r.ID)
+	if r.Kind == "restore" {
+		c.alertRun(r)
+	}
+	return r, nil
+}
+
+func (c *call) incidents() []model.Incident {
+	all := store.List[model.Incident](c.tx, "incidents", c.key(""))
+	slices.SortFunc(all, func(a, b model.Incident) int {
+		if (a.Closed == nil) != (b.Closed == nil) {
+			return cmp.Compare(boolInt(a.Closed != nil), boolInt(b.Closed != nil))
+		}
+		return b.Opened.Compare(a.Opened)
+	})
+	return all
+}
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}

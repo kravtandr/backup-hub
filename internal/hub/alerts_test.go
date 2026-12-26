@@ -1,0 +1,163 @@
+package hub
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kravtandr/backup-hub/internal/config"
+	"github.com/kravtandr/backup-hub/internal/model"
+	"github.com/kravtandr/backup-hub/internal/notify"
+	"github.com/kravtandr/backup-hub/internal/store"
+)
+
+type sender struct {
+	payloads []string
+	fail     error
+}
+
+func (s *sender) Send(_ context.Context, token, chatID, msg string) error {
+	s.payloads = append(s.payloads, msg)
+	return s.fail
+}
+func alertsHarness(t *testing.T) (*Hub, *time.Time, func()) {
+	t.Helper()
+	root := t.TempDir()
+	db, err := store.Open(filepath.Join(root, "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC)
+	tokenFile := filepath.Join(root, "credential")
+	if err := os.WriteFile(tokenFile, []byte("test-private-value"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := &Hub{Config: config.Hub{Telegram: []config.Telegram{{ID: "alerts", Project: "shop", ChatID: "-10", TokenFile: tokenFile, TimeZone: "UTC", SummaryHour: 15}}}, DB: db, Clock: func() time.Time { return now }}
+	t.Cleanup(func() { h.DB.Close() })
+	restart := func() {
+		if err := h.DB.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err := store.Open(filepath.Join(root, "hub.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.DB = db
+	}
+	return h, &now, restart
+}
+
+func TestAlertsDurableRetryAndDedup(t *testing.T) {
+	h, clock, restart := alertsHarness(t)
+	run := func(id string, active bool) {
+		if err := h.DB.Within(func(tx *store.Tx) error {
+			c := call{tx: tx, actor: config.Actor{Project: "shop"}, h: h, now: *clock}
+			c.incident("backup", "orders", "STORAGE_FULL", id, active)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("first", true)
+	run("second", true)
+	s := &sender{fail: &notify.DeliveryError{Code: "RATE_LIMITED", Temporary: true, RetryAfter: 30 * time.Second}}
+	attempt := func() {
+		if err := h.Deliver(t.Context(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempt()
+	restart()
+	s.fail = nil
+	*clock = clock.Add(25 * time.Second)
+	attempt()
+	if len(s.payloads) != 1 {
+		t.Fatal("ignored Retry-After")
+	}
+	*clock = clock.Add(6 * time.Second)
+	attempt()
+	attempt()
+	if len(s.payloads) != 2 || s.payloads[0] != s.payloads[1] {
+		t.Fatal(s.payloads)
+	}
+	run("", false)
+	run("", false)
+	attempt()
+	attempt()
+	if len(s.payloads) != 3 || !strings.Contains(s.payloads[2], "устранена") || strings.Contains(strings.Join(s.payloads, ""), "test-private-value") {
+		t.Fatal(s.payloads)
+	}
+	if err := h.DB.Within(func(tx *store.Tx) error {
+		list := store.List[model.Incident](tx, "incidents", "shop/")
+		if len(list) != 1 || list[0].Count != 2 || list[0].Closed == nil || list[0].Delivery != "sent" {
+			t.Fatal(list)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestLastRecoveryPointAgeNotHeartbeat(t *testing.T) {
+	h, clock, _ := alertsHarness(t)
+	h.Config.Workers = []config.Registration{{ID: "worker", Project: "shop"}}
+	h.Config.OfflineAfterSeconds = 120
+	at := *clock
+	write := func(fresh bool) {
+		if err := h.DB.Within(func(tx *store.Tx) error {
+			tx.Put("inventory", "shop/worker", model.Inventory{WorkerID: "worker", Project: "shop", LastSeen: *clock})
+			tx.Put("plans", "shop/orders", model.Plan{Policy: model.Policy{Name: "orders", Project: "shop", MaxRecoveryPointAge: "PT1H"}, CreatedAt: at})
+			if fresh {
+				now := *clock
+				tx.Put("success", "shop/orders/backup", model.Run{State: "succeeded", Kind: "backup", SnapshotID: strings.Repeat("f", 64), DataAt: &now, Files: 1})
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(open int) {
+		if err := h.Inspect(); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.DB.Within(func(tx *store.Tx) error {
+			if got := len(store.List[string](tx, "open", "shop/")); got != open {
+				t.Fatalf("open %d, want %d", got, open)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(true)
+	check(0)
+	*clock = clock.Add(2 * time.Hour)
+	check(2)
+	write(false)
+	check(1)
+	write(true)
+	check(0)
+	s := &sender{}
+	for range 4 {
+		if err := h.Deliver(t.Context(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(s.payloads) != 2 || strings.Contains(strings.Join(s.payloads, ""), "🔴") {
+		t.Fatal(s.payloads)
+	}
+	*clock = clock.Add(time.Hour)
+	write(true)
+	check(0)
+	check(0)
+	for range 2 {
+		if err := h.Deliver(t.Context(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(s.payloads) != 3 || !strings.Contains(s.payloads[2], "1/1") {
+		t.Fatal("missing or duplicate digest", s.payloads)
+	}
+}

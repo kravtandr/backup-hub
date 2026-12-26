@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+# These checks must work without fetching dependencies or starting Docker.
+export GOPROXY=off GOTOOLCHAIN=local npm_config_offline=true
+make lint
+make test-fast

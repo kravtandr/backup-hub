@@ -1,0 +1,347 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+	_ "time/tzdata"
+
+	"github.com/kravtandr/backup-hub/internal/client"
+	"github.com/kravtandr/backup-hub/internal/config"
+	"github.com/kravtandr/backup-hub/internal/engine"
+	"github.com/kravtandr/backup-hub/internal/hub"
+	"github.com/kravtandr/backup-hub/internal/model"
+	"github.com/kravtandr/backup-hub/internal/notify"
+	"github.com/kravtandr/backup-hub/internal/store"
+	"github.com/kravtandr/backup-hub/internal/worker"
+	"github.com/kravtandr/backup-hub/web"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const usage = `backup-hub — encrypted backups and isolated restores
+
+  demo [--port 8787]                         disposable loopback-only demo
+  init --dir DIR [--host HOST] [--port 8443] [--project ID] [--worker ID]
+  enroll --authority DIR --dir NEW_DIR --url HTTPS_URL --project ID --worker ID
+  export-state --config hub.json --dir NEW_DIR    local snapshot of Hub metadata
+  hub --config hub.json                      HTTPS control plane
+  worker --config worker.json                outbound mTLS worker
+  mcp --config client.json                   stdio server
+  ctl --config client.json COMMAND           JSON CLI
+
+Commands:
+  status | capabilities | policies | incidents | audit
+  snapshots [POLICY [BEFORE_RUN]] | runs [POLICY [BEFORE_RUN]] | run ID | incident ID
+  policy-preview FILE | policy-apply FILE EXPECTED_REVISION  (FILE may be -)
+  backup POLICY IDEMPOTENCY_KEY | verify POLICY IDEMPOTENCY_KEY
+  restore-preview POLICY SNAPSHOT_ID WORKER TARGET | restore PLAN_ID
+  notify-test PROFILE_ID  (owner only, sends an external message)
+`
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
+		var apiErr model.APIError
+		if errors.As(err, &apiErr) {
+			_ = json.NewEncoder(os.Stderr).Encode(apiErr)
+		} else {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		os.Exit(1)
+	}
+}
+func run(ctx context.Context, args []string, out io.Writer) error {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
+		_, err := fmt.Fprint(out, usage)
+		return err
+	}
+	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	if args[0] == "export-state" {
+		path := fs.String("config", "", "local Hub configuration")
+		dir := fs.String("dir", "", "new private directory")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New(usage)
+		}
+		if err := exportState(ctx, *path, *dir); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintln(out, "SQLite quick_check OK. Protect the export and retain credentials separately.")
+		return err
+	}
+	if args[0] == "demo" {
+		port := fs.Int("port", 8787, "loopback port")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("unexpected demo arguments")
+		}
+		return demo(ctx, *port, out)
+	}
+	if args[0] == "init" || args[0] == "enroll" {
+		dir := fs.String("dir", "", "new directory to create")
+		project := fs.String("project", "studio", "project ID")
+		workerID := fs.String("worker", "worker-one", "worker ID")
+		host := fs.String("host", "127.0.0.1", "DNS name or IP for TLS")
+		port := fs.Int("port", 8443, "Hub API port")
+		ca := fs.String("authority", "", "offline issuing directory")
+		endpoint := fs.String("url", "", "Hub https://host:port")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *dir == "" || fs.NArg() != 0 {
+			return errors.New("provide --dir for a fresh directory")
+		}
+		if args[0] == "enroll" {
+			if *ca == "" || *endpoint == "" {
+				return errors.New("--authority and --url are required")
+			}
+			reg, err := config.Register(*ca, *dir, *project, *workerID, *endpoint)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(out).Encode(reg)
+		}
+		if err := config.Init(*dir, *host, *port, *project, *workerID); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintln(out, "Created private configuration in", *dir, ". Keep authority offline. Review worker rules and Hub listen address before starting.")
+		return err
+	}
+	path := fs.String("config", "", "configuration file")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *path == "" || args[0] != "ctl" && fs.NArg() != 0 {
+		return errors.New(usage)
+	}
+	switch args[0] {
+	case "hub":
+		var cfg config.Hub
+		if err := config.Load(*path, &cfg); err != nil {
+			return err
+		}
+		ln, err := net.Listen("tcp", cfg.Listen)
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+		return serveHub(ctx, cfg, ln)
+	case "worker":
+		var cfg config.Worker
+		if err := config.Load(*path, &cfg); err != nil {
+			return err
+		}
+		return serveWorker(ctx, cfg)
+	case "ctl", "mcp":
+		var cfg config.Client
+		if err := config.Load(*path, &cfg); err != nil {
+			return err
+		}
+		cl, err := client.New(cfg)
+		if err != nil {
+			return err
+		}
+		if args[0] == "mcp" {
+			return cl.MCP().Run(ctx, &mcp.StdioTransport{})
+		}
+		return ctl(ctx, cl, fs.Args(), out)
+	default:
+		return errors.New(usage)
+	}
+}
+
+func ctl(ctx context.Context, c *client.Client, args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	a := client.Args{}
+	command := args[0]
+	switch command {
+	case "status", "capabilities", "policies", "incidents", "audit":
+		if len(args) != 1 {
+			return errors.New(usage)
+		}
+	case "snapshots", "runs":
+		if len(args) > 3 {
+			return errors.New(usage)
+		}
+		if len(args) >= 2 {
+			a.Name = args[1]
+		}
+		if len(args) == 3 {
+			a.Before = args[2]
+		}
+	case "incident", "run", "restore", "notify-test":
+		if len(args) != 2 {
+			return errors.New(usage)
+		}
+		a.ID = args[1]
+	case "backup", "verify":
+		if len(args) != 3 {
+			return errors.New(usage)
+		}
+		a.Name = args[1]
+		a.Key = args[2]
+	case "policy-preview", "policy-apply":
+		if command == "policy-preview" && len(args) != 2 || command == "policy-apply" && len(args) != 3 {
+			return errors.New(usage)
+		}
+		if len(args) == 3 {
+			n, err := strconv.Atoi(args[2])
+			if err != nil || n < 0 {
+				return errors.New("invalid revision")
+			}
+			a.Revision = n
+		}
+		input := os.Stdin
+		if args[1] != "-" {
+			var err error
+			input, err = os.Open(args[1])
+			if err != nil {
+				return err
+			}
+			defer input.Close()
+		}
+		if err := config.Decode(input, &a.Policy); err != nil {
+			return fmt.Errorf("invalid policy: %w", err)
+		}
+	case "restore-preview":
+		if len(args) != 5 {
+			return errors.New(usage)
+		}
+		a.Restore = model.RestoreRequest{Policy: args[1], SnapshotID: args[2], WorkerID: args[3], TargetRef: args[4]}
+	default:
+		return errors.New(usage)
+	}
+	b, err := c.Do(ctx, command, a)
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	if err = json.Indent(&buf, b, "", "  "); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, buf.String())
+	return err
+}
+
+func server(handler http.Handler) *http.Server {
+	return &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+}
+
+func serveHub(ctx context.Context, c config.Hub, ln net.Listener) error {
+	db, err := store.Open(c.DB)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	h := &hub.Hub{Config: c, DB: db}
+	return runPanel(ctx, h, ln)
+}
+
+func runPanel(ctx context.Context, h *hub.Hub, ln net.Listener) error {
+	tlsCfg, err := h.Config.TLS.Server()
+	if err != nil {
+		return err
+	}
+	srv := server(h.Handler(web.Bundle()))
+	srv.TLSConfig = tlsCfg
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		var inspected time.Time
+		for {
+			if time.Since(inspected) >= 10*time.Second {
+				if err := h.Inspect(); err != nil {
+					slog.Error("monitor inspection failed", "error", err)
+				}
+				inspected = time.Now()
+			}
+			if err := h.Deliver(ctx, notify.Client{}); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("delivery state unavailable", "error", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	defer func() { cancel(); <-done }()
+	return serve(ctx, srv, ln, true)
+}
+
+func serve(ctx context.Context, srv *http.Server, ln net.Listener, secure bool) error {
+	finished := make(chan struct{})
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		select {
+		case <-ctx.Done():
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if srv.Shutdown(stopCtx) != nil {
+				_ = srv.Close()
+			}
+		case <-finished:
+		}
+	}()
+	// Serve returns as soon as Shutdown closes the listener. Keep the DB
+	// and sandbox alive while the last handlers finish their transactions.
+	defer func() { close(finished); <-drained }()
+	slog.Info("listening", "address", ln.Addr().String(), "tls", secure)
+	var err error
+	if secure {
+		err = srv.ServeTLS(ln, "", "")
+	} else {
+		err = srv.Serve(ln)
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func serveWorker(ctx context.Context, c config.Worker) error {
+	if err := engine.CheckVersion(ctx); err != nil {
+		return err
+	}
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(c.DB), 0700); err != nil {
+		return err
+	}
+	tr, err := c.TLS.HTTPClient()
+	if err != nil {
+		return err
+	}
+	db, err := store.Open(c.DB)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	w := worker.Worker{Config: c, DB: db, Client: tr, Engine: engine.Engine{Config: c}}
+	return w.Run(ctx)
+}

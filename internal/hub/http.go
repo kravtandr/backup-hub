@@ -1,0 +1,228 @@
+// Package hub owns the authenticated control plane. No repository address,
+// source credential or restored payload is part of the HTTP API.
+package hub
+
+import (
+	"bytes"
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/kravtandr/backup-hub/internal/config"
+	"github.com/kravtandr/backup-hub/internal/model"
+	"github.com/kravtandr/backup-hub/internal/store"
+)
+
+//go:embed openapi.json
+var spec embed.FS
+
+type Hub struct {
+	DB     *store.DB
+	Config config.Hub
+	Clock  func() time.Time
+}
+
+func (h *Hub) now() time.Time {
+	if h.Clock != nil {
+		return h.Clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+type fault struct {
+	Status int
+	Code   string
+}
+
+func (e fault) Error() string    { return e.Code }
+func bad(code string) error      { return fault{400, code} }
+func conflict(code string) error { return fault{409, code} }
+
+var missing = fault{404, "NOT_FOUND"}
+var denied = fault{403, "FORBIDDEN"}
+var unauthenticated = fault{401, "UNAUTHORIZED"}
+
+func response(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func reject(w http.ResponseWriter, err error) {
+	var e fault
+	if !errors.As(err, &e) {
+		e = fault{500, "INTERNAL_ERROR"}
+	}
+	response(w, e.Status, model.APIError{Code: e.Code, Retryable: e.Status >= 500 || e.Status == 429})
+}
+
+type call struct {
+	h     *Hub
+	tx    *store.Tx
+	actor config.Actor
+	req   *http.Request
+	body  []byte
+	now   time.Time
+}
+type endpoint func(*call) (any, error)
+
+func (c *call) decode(dst any) error {
+	if config.Decode(bytes.NewReader(c.body), dst) != nil {
+		return bad("INVALID_JSON")
+	}
+	return nil
+}
+func (c *call) key(s string) string { return c.actor.Project + "/" + s }
+func (c *call) audit(action, subject, detail string) {
+	row := model.Audit{At: c.now, Actor: c.actor.ID, Action: action, Subject: subject, Detail: detail}
+	c.tx.Put("audit", c.key(fmt.Sprintf("%020d/%s", c.now.UnixNano(), model.ID("a"))), row)
+}
+
+func (h *Hub) actor(r *http.Request) (config.Actor, error) {
+	header := r.Header.Get("Authorization")
+	if !strings.HasPrefix(header, "Bearer ") || len(header) < 39 {
+		return config.Actor{}, unauthenticated
+	}
+	hash := config.Hash([]byte(strings.TrimPrefix(header, "Bearer ")))
+	for _, a := range h.Config.Actors {
+		if subtle.ConstantTimeCompare([]byte(hash), []byte(a.TokenHash)) == 1 {
+			return a, nil
+		}
+	}
+	return config.Actor{}, unauthenticated
+}
+
+func (h *Hub) worker(r *http.Request) (config.Actor, error) {
+	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 {
+		return config.Actor{}, unauthenticated
+	}
+	cert := r.TLS.PeerCertificates[0]
+	for _, reg := range h.Config.Workers {
+		if cert.Subject.CommonName == reg.ID && config.Hash(cert.Raw) == reg.Fingerprint {
+			return config.Actor{ID: reg.ID, Project: reg.Project, Role: "worker"}, nil
+		}
+	}
+	return config.Actor{}, denied
+}
+
+func (h *Hub) Handler(web fs.FS) http.Handler {
+	mux := http.NewServeMux()
+	handle := func(pattern, access string, fn endpoint) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			var a config.Actor
+			var err error
+			if access == "worker" {
+				a, err = h.worker(r)
+			} else {
+				a, err = h.actor(r)
+			}
+			if err != nil {
+				reject(w, err)
+				return
+			}
+			if access == "owner" && a.Role != "owner" || access == "write" && a.Role == "viewer" {
+				reject(w, denied)
+				return
+			}
+			data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+			if err != nil {
+				reject(w, fault{413, "BODY_LIMIT"})
+				return
+			}
+			if len(data) > 0 && !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+				reject(w, fault{415, "EXPECTED_JSON"})
+				return
+			}
+			var result any
+			c := &call{h: h, actor: a, req: r, body: data, now: h.now()}
+			err = h.DB.Within(func(tx *store.Tx) error {
+				c.tx = tx
+				var err error
+				result, err = fn(c)
+				return err
+			})
+			if err != nil {
+				if r.Method != "GET" && access != "worker" {
+					var f fault
+					if errors.As(err, &f) {
+						_ = h.DB.Within(func(tx *store.Tx) error { c.tx = tx; c.audit("refused", pattern, f.Code); return nil })
+					}
+				}
+				reject(w, err)
+				return
+			}
+			response(w, 200, result)
+		})
+	}
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { response(w, 200, map[string]string{"status": "ok"}) })
+	mux.HandleFunc("GET /openapi.json", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := spec.ReadFile("openapi.json")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	})
+	handle("GET /v1/status", "read", (*call).status)
+	handle("GET /v1/capabilities", "read", (*call).capabilities)
+	handle("GET /v1/policies", "read", func(c *call) (any, error) { return store.List[model.Plan](c.tx, "plans", c.key("")), nil })
+	handle("POST /v1/policies/preview", "write", func(c *call) (any, error) { return c.policy(false) })
+	handle("PUT /v1/policies/{project}/{name}", "write", func(c *call) (any, error) { return c.policy(true) })
+	handle("GET /v1/runs", "read", func(c *call) (any, error) { return c.runList(false) })
+	handle("POST /v1/runs", "write", (*call).launch)
+	handle("GET /v1/runs/{id}", "read", func(c *call) (any, error) {
+		var run model.Run
+		if !c.tx.Get("runs", c.key(c.req.PathValue("id")), &run) {
+			return nil, missing
+		}
+		return run, nil
+	})
+	handle("GET /v1/snapshots", "read", func(c *call) (any, error) { return c.runList(true) })
+	handle("POST /v1/restores/preview", "write", (*call).previewRestore)
+	handle("POST /v1/restores/{id}/execute", "write", (*call).restore)
+	handle("GET /v1/incidents", "read", func(c *call) (any, error) { return c.incidents(), nil })
+	handle("GET /v1/incidents/{id}", "read", func(c *call) (any, error) {
+		var v model.IncidentDetail
+		if !c.tx.Get("incidents", c.key(c.req.PathValue("id")), &v.Incident) {
+			return nil, missing
+		}
+		var run, last model.Run
+		if v.RunID != "" && c.tx.Get("runs", c.key(v.RunID), &run) {
+			v.Run = &run
+		}
+		if v.Kind != "worker" && c.tx.Get("success", c.key(v.Subject+"/backup"), &last) && last.Full() {
+			v.LastBackup = &last
+			age := int64(c.now.Sub(*last.DataAt) / time.Second)
+			v.RecoveryPointAgeSeconds = &age
+		}
+		return v, nil
+	})
+	handle("GET /v1/audit", "owner", func(c *call) (any, error) { return store.Page[model.Audit](c.tx, "audit", c.key(""), true, 250), nil })
+	handle("POST /v1/notification-profiles/{id}/test", "owner", (*call).testNotification)
+	handle("POST /v1/worker/sync", "worker", (*call).syncWorker)
+	if web != nil {
+		mux.Handle("GET /", http.FileServerFS(web))
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; style-src 'self' 'unsafe-inline'")
+		mux.ServeHTTP(w, r)
+	})
+}
+func expectedRevision(s string) (int, error) {
+	if s == "" {
+		return 0, nil
+	}
+	rev, err := strconv.Atoi(strings.Trim(s, "\""))
+	if err != nil || rev < 0 {
+		return 0, bad("INVALID_REVISION")
+	}
+	return rev, nil
+}

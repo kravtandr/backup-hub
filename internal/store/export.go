@@ -1,0 +1,58 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+)
+
+func readOnly(path string) (*sql.DB, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || !filepath.IsAbs(path) {
+		return nil, errors.New("expected an existing regular SQLite file")
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)"}
+	return sql.Open("sqlite", u.String())
+}
+
+// Export uses SQLite's own read transaction, including WAL changes. It never
+// competes for the application's exclusive writer lock or replaces an export.
+func Export(ctx context.Context, source, destination string) (err error) {
+	db, err := readOnly(source)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var count int
+	if err = db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='objects'").Scan(&count); err != nil || count != 1 {
+		return errors.New("expected a Backup Hub database")
+	}
+	f, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(destination)
+		}
+	}()
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if _, err = db.ExecContext(ctx, "VACUUM INTO ?", destination); err != nil {
+		return err
+	}
+	copy, err := readOnly(destination)
+	if err != nil {
+		return err
+	}
+	defer copy.Close()
+	var verdict string
+	if err = copy.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&verdict); err != nil || verdict != "ok" {
+		return errors.New("export failed SQLite quick_check")
+	}
+	return nil
+}

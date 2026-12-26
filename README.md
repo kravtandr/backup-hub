@@ -1,0 +1,116 @@
+# Backup Hub
+
+[English](README.md) · [Русский](README.ru.md)
+
+<img align="right" src="web/public/squirrel.png" alt="" width="100" height="100" />
+
+Backup Hub is a self-hosted backup service for agents and people. The owner authorizes sources, repositories and restore targets. The agent schedules and runs operations through MCP, the CLI or HTTP. Each worker keeps a local copy of its policy and continues making backups while the control panel is offline.
+
+```mermaid
+flowchart LR
+  Agent["Agent · MCP / CLI"] --> API["Hub · HTTPS API"]
+  Browser["Web console"] --> API
+  API --- HubDB[(Hub SQLite)]
+  API --> TG["Telegram"]
+  W["Worker · scheduler"] -->|"outbound mTLS"| API
+  W --- WDB[(Local SQLite)]
+  Src["Files / pg_dump"] --> W
+  W <-->|"restic"| Repo["Local volume · S3 · REST · SFTP"]
+  W --> R["Isolated target"]
+  W -->|"successful backup"| M["External monitor"]
+```
+
+## Quick start
+
+Development requires macOS or Linux on arm64/amd64, Bash, Make, curl, tar, bzip2, Node.js 26 and npm. The full test suite also uses Docker, `htpasswd` and a C compiler for the Go race detector. You can run the demo without Docker.
+
+```sh
+make setup
+make demo
+```
+
+Open [127.0.0.1:8787](http://127.0.0.1:8787). The demo creates temporary keys, three jobs with synthetic files and real encrypted snapshots. Use the fourth source, `archive`, to create a job of your own. Select “Восстановить” (Restore) to preview a restore plan. Choose `sandbox` for a disposable test or `recovery` to keep the result until you stop the demo.
+
+The demo listens on loopback only and requires no browser token. Anyone on the machine who can reach that port can control the demo. Never expose this port through a proxy. Press `Ctrl+C` to remove the sandbox. To choose a different port after building, run `.build/backup-hub demo --port 18787`.
+
+## Separate processes and persistent state
+
+Run this development example from the repository root. After `make setup`, run the following commands once.
+
+```sh
+make build
+node examples/local.mjs
+```
+
+The script creates a **new** directory at `.runtime/studio`, a `proof.txt` file, a dedicated local repository and private configuration files. It refuses to reuse the same path. This single-disk example is for learning.
+
+Start the Hub and worker in separate terminals.
+
+```sh
+.build/backup-hub hub --config .runtime/studio/hub/hub.json
+```
+
+```sh
+PATH="$PWD/.tools/bin:$PATH" .build/backup-hub worker --config .runtime/studio/worker/worker.json
+```
+
+Use the agent client in a third terminal. The CLI prints JSON. To use the console at `https://127.0.0.1:8443`, first trust the public `hub/ca.pem` in a dedicated browser profile. Only enter the token from the appropriate private file in the login form. Keep certificate verification enabled.
+
+```sh
+bhctl() { .build/backup-hub ctl --config .runtime/studio/agent/client.json "$@"; }
+bhctl capabilities
+bhctl policy-preview examples/documents.json
+bhctl policy-apply examples/documents.json 0
+bhctl status
+```
+
+For a new job, `expectedRevision` is zero. For updates, supply the number from the current plan. Once `ackRevision` matches `revision`, start the first backup.
+
+```sh
+bhctl backup documents first-documents
+bhctl runs documents
+bhctl snapshots documents
+```
+
+If the response is lost, retry with the same key. Use a new key for a new operation. After the first successful backup, the worker runs its first scheduled restore test automatically. Look for `latest.documents.test` in `status` and compare its `snapshotId` with the backup's snapshot ID. [Restore data and verify the result](docs/recovery.md).
+
+## Connect an agent
+
+Launch the local MCP server over stdio from a trusted client. Use the absolute path to `.build/backup-hub` as the executable. Pass `mcp`, `--config` and the absolute path to `agent/client.json` as arguments. For routine operations the agent only needs the `agent` directory.
+
+```sh
+.build/backup-hub mcp --config .runtime/studio/agent/client.json
+```
+
+The repository includes the [backup-hub skill](skills/backup-hub/SKILL.md). For Codex, copy the entire `skills/backup-hub` directory to your chosen project or user skills directory. Configure the MCP connection and grant client access separately. The running Hub serves the [OpenAPI 3.1 contract](internal/hub/openapi.json) at `GET /openapi.json`. List commands with `.build/backup-hub --help`.
+
+## Scope of the first version
+
+- One active Hub, one local SQLite database per process and one executor per worker. Snapshot data travels directly between worker and repository. Policies and reports synchronize after reconnection.
+- Sources include file directories and a logical export of one PostgreSQL database. Provide a consistent snapshot for related files that can change during a backup. PostgreSQL point-in-time recovery requires a separate WAL strategy.
+- Targets include local disks or NAS, S3 over HTTPS, rest-server over HTTPS and SFTP. The API cannot delete history. `retentionRef` points to the owner's policy. The service does not prune snapshots automatically.
+- Restores go to fresh test or recovery targets. The owner controls production cutover. An independent monitor can report missed backups when the Hub is down.
+
+## Guides
+
+- [Approved v0.2 plan](docs/architecture/backup-hub-v0.2.md) and [implementation decision](docs/adr/0002-architecture.md). The plan retains its original wording.
+- [Installation, storage, PostgreSQL and Telegram](docs/operations.md)
+- [Recovery, node loss and emergency kit](docs/recovery.md)
+- [Agent guide to preparing a VPS](skills/backup-hub/references/secure-vps.md)
+
+## Development
+
+`make setup` downloads pinned versions of Go 1.27.5, restic 0.20.0 and rest-server 0.15.0 into `.tools`, checks their digests, downloads Go modules and runs `npm ci`. `make build` builds the React console with Vite and embeds it in `.build/backup-hub`. The packaged Hub and MCP server run without Node.js. Workers require restic in `PATH` and the PostgreSQL client tools for database operations.
+
+| Command | Checks |
+|---|---|
+| `make hooks` | Activate the native hook in a fresh clone after `make setup`. Preserve existing hooks |
+| `git hook run pre-commit` | Run the hook without creating a commit |
+| `make lint` | gofmt, go vet and TypeScript |
+| `make test-fast` | Short Go suite and console tests without external services |
+| `make test` | Go race detector, Node, real restic and isolated integration tests |
+| `make test-storage` | HTTPS rest-server, user isolation, deletion denial and restore |
+| `make test-postgres` | Disposable offline PostgreSQL container, emergency recovery, interrupted dump and full volume |
+| `make verify` | Static checks, full tests, build, running the example and restoring through a second worker after stopping the first |
+
+The GitHub Actions `verify` job runs `make setup` and `make verify` for pull requests and pushes to `main` and `release/**`. See [AGENTS.md](AGENTS.md) for project rules and [DEPLOYMENT.md](DEPLOYMENT.md) for environment status.
