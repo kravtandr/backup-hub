@@ -5,6 +5,7 @@ import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { get } from 'node:https'
 import { createServer } from 'node:net'
+import { createInterface } from 'node:readline'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
@@ -56,6 +57,58 @@ async function stop(child) {
     clearTimeout(timer)
   }
 }
+
+test('demo connects two isolated projects with the same task name', { timeout: 90000 }, async (t) => {
+  const demo = spawn(bin, ['demo', '--port', '0'], { stdio: ['ignore', 'pipe', 'inherit'] })
+  t.after(() => stop(demo))
+  const lines = createInterface({ input: demo.stdout })
+  const path = await new Promise((resolve, reject) => {
+    lines.on('line', (line) => {
+      if (line.startsWith('Temporary CLI')) resolve(line.slice('Temporary CLI'.length).trim())
+    })
+    demo.once('error', reject)
+    demo.once('exit', () => reject(new Error('demo stopped before startup')))
+  })
+  const cli = (...args) =>
+    JSON.parse(
+      execFileSync(bin, ['ctl', '--config', path, ...args], {
+        encoding: 'utf8',
+        timeout: 15000,
+        stdio: 'pipe',
+      }),
+    )
+  assert.deepEqual(cli('projects').projects, ['studio', 'shop'])
+  assert.throws(
+    () => cli('status'),
+    (e) => JSON.parse(e.stderr).code === 'PROJECT_REQUIRED',
+  )
+  const points = []
+  for (const [project, count] of [
+    ['studio', 3],
+    ['shop', 1],
+  ]) {
+    const data = await until(() => {
+      const state = cli('--project', project, 'status')
+      return (
+        state.policies.length === count && state.policies.every((p) => state.latest[p.name]?.test) && state
+      )
+    }, project + ' backups and automatic restores')
+    assert.equal(data.project, project)
+    assert.equal(data.workers.length, 1)
+    assert(data.runs.every((r) => r.project === project))
+    const { backup, test: drill } = data.latest.documents
+    assert.equal(backup.snapshotId, drill.snapshotId)
+    assert.equal(drill.state, 'succeeded')
+    points.push(backup)
+  }
+  for (const field of ['snapshotId', 'repositoryId', 'workerId', 'bytes']) {
+    assert.notEqual(points[0][field], points[1][field], field)
+  }
+  assert.throws(
+    () => cli('--project', 'shop', 'run', points[0].id),
+    (e) => JSON.parse(e.stderr).code === 'NOT_FOUND',
+  )
+})
 
 test('packaged Hub, console, agent, offline primary and real standby restore', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'backup-hub-smoke-'))

@@ -29,7 +29,7 @@ make setup
 make demo
 ```
 
-Open [127.0.0.1:8787](http://127.0.0.1:8787). The demo creates temporary keys, three jobs with synthetic files and real encrypted snapshots. Use the fourth source, `archive`, to create a job of your own. Select “Восстановить” (Restore) to preview a restore plan. Choose `sandbox` for a disposable test or `recovery` to keep the result until you stop the demo.
+Open [127.0.0.1:8787](http://127.0.0.1:8787). The demo creates temporary keys and real encrypted snapshots of synthetic files. Switch between `studio` (three jobs) and `shop` (one job). Both have a `documents` job with different data, workers and storage. Use the extra `archive` source in the first project to create your own job. Select “Восстановить” (Restore) to preview a restore plan. Choose `sandbox` for a disposable test or `recovery` to keep the result until you stop the demo.
 
 The demo listens on loopback only and requires no browser token. Anyone on the machine who can reach that port can control the demo. Never expose this port through a proxy. Press `Ctrl+C` to remove the sandbox. To choose a different port after building, run `.build/backup-hub demo --port 18787`.
 

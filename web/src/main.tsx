@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { api, RequestError, timestamp } from './data'
-import type { Operation, Overview, Run } from './data'
+import type { Operation, Overview, Projects, Run } from './data'
 import { Icon } from './art'
 import { Sheet } from './dialogs'
 import { Content, pages } from './pages'
@@ -109,6 +109,8 @@ function App() {
   const [login, setLogin] = useState(!sandbox)
   const [loading, setLoading] = useState(sandbox)
   const [view, setView] = useState<View>()
+  const [directory, setDirectory] = useState<Projects>()
+  const [project, setProject] = useState('')
   const [page, go] = useState(currentPage)
   const [cursors, setCursors] = useState<string[]>([])
   const before = cursors.at(-1)
@@ -130,10 +132,12 @@ function App() {
     drawer.current?.close()
     showMenu(false)
   }
-  const call = useMemo(() => api(token, () => setDemo(true)), [token])
+  const call = useMemo(() => api(token, () => setDemo(true), project), [token, project])
   const refresh = () => update((g) => g + 1)
   const logout = () => {
     setView(undefined)
+    setDirectory(undefined)
+    setProject('')
     setToken('')
     setLogin(true)
     open(null)
@@ -162,14 +166,22 @@ function App() {
     }
   }, [])
   useEffect(() => {
-    document.title = pages[page] + ' · Backup Hub'
-  }, [page])
+    document.title = [pages[page], project, 'Backup Hub'].filter(Boolean).join(' · ')
+  }, [page, project])
   useEffect(() => {
     if (login) return
     let active = true,
       timer: number
     const poll = async () => {
       try {
+        if (!project) {
+          const allowed = await call<Projects>('projects')
+          if (!active) return
+          if (!allowed.projects.includes(allowed.defaultProject)) throw new RequestError('INVALID_PROJECT')
+          setDirectory(allowed)
+          setProject(allowed.defaultProject)
+          return
+        }
         const data = await call<Overview>('status')
         if (!active) return
         if (page === 'audit' && data.role !== 'owner') {
@@ -180,6 +192,7 @@ function App() {
           (page === 'snapshots' ? 'snapshots' : 'runs') +
           (before ? '?before=' + encodeURIComponent(before) : '')
         const list = page === 'snapshots' || page === 'history' ? await call<Run[]>(url) : undefined
+        if (list?.some((run) => run.project !== project)) throw new RequestError('PROJECT_MISMATCH')
         const audit = page === 'audit' ? await call<Audit[]>('audit') : undefined
         if (active) {
           setView({ data, list, audit, section: page, before })
@@ -187,7 +200,7 @@ function App() {
         }
       } catch (e) {
         if (!active) return
-        if (e instanceof RequestError && e.code === 'UNAUTHORIZED') {
+        if (e instanceof RequestError && ['UNAUTHORIZED', 'FORBIDDEN', 'PROJECT_MISMATCH'].includes(e.code)) {
           logout()
           if (token) setError(e.message)
           return
@@ -205,7 +218,7 @@ function App() {
       active = false
       window.clearTimeout(timer)
     }
-  }, [call, token, page, before, generation, login])
+  }, [call, token, project, page, before, generation, login])
   if (login && location.protocol !== 'https:')
     return (
       <main className="login">
@@ -228,7 +241,7 @@ function App() {
         }}
       />
     )
-  if (!view)
+  if (!view || !directory)
     return (
       <main className="login">
         <div className="card">
@@ -247,13 +260,25 @@ function App() {
       </main>
     )
   const { data } = view
+  const switching = data.project !== project
+  const switchProject = (next: string) => {
+    if (!directory.projects.includes(next) || next === project) return
+    closeMenu()
+    open(null)
+    announce('')
+    setError('')
+    setCursors([])
+    setLoading(true)
+    setProject(next)
+    window.scrollTo(0, 0)
+  }
   const list = view.section === page && view.before === before ? view.list : undefined
   const cursor = list?.length === 500 ? list.at(-1)?.id : undefined
   const navigate = (pages: string[]) => {
     setCursors(pages)
     window.scrollTo(0, 0)
   }
-  const active = data.incidents.filter((i) => !i.closed).length
+  const active = switching ? 0 : data.incidents.filter((i) => !i.closed).length
   const link = (id: Page) => (
     <a key={id} href={'#' + id} aria-current={id === page ? 'page' : undefined} onClick={closeMenu}>
       <Icon name={id} />
@@ -334,9 +359,29 @@ function App() {
             ) : (
               <Icon name="project" size={18} />
             )}
-            <b>{data.project}</b>
-            <Icon name="right" size={14} />
-            <span>{pages[page]}</span>
+            {directory.projects.length > 1 ? (
+              <div className="picker">
+                <select
+                  aria-label="Проект"
+                  title={project}
+                  value={project}
+                  onChange={(e) => switchProject(e.target.value)}
+                >
+                  {directory.projects.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+                <Icon name="down" size={15} />
+              </div>
+            ) : (
+              <b title={project}>{project}</b>
+            )}
+            <span className="breadcrumb">
+              <Icon name="right" size={14} />
+              {pages[page]}
+            </span>
           </div>
           <div className="barRight">
             {demo && (
@@ -344,9 +389,16 @@ function App() {
                 Демо
               </span>
             )}
-            <span className={'updated' + (error ? ' offline' : '')} title={timestamp(data.now)}>
+            <span
+              className={'updated' + (error ? ' offline' : '')}
+              title={switching ? project : timestamp(data.now)}
+            >
               <span className="pip" />
-              {error ? 'Нет связи' : 'Обновлено ' + new Date(data.now).toLocaleTimeString('ru-RU')}
+              {error
+                ? 'Нет связи'
+                : switching
+                  ? 'Подключение…'
+                  : 'Обновлено ' + new Date(data.now).toLocaleTimeString('ru-RU')}
             </span>
             <button
               className="icon refresh"
@@ -363,10 +415,10 @@ function App() {
             </button>
           </div>
         </header>
-        <main className="content">
+        <main className="content" aria-busy={switching && !error}>
           <div className="headingLine">
             <h1>{pages[page]}</h1>
-            {data.role !== 'viewer' && (page === 'overview' || page === 'tasks') && (
+            {!switching && data.role !== 'viewer' && (page === 'overview' || page === 'tasks') && (
               <button className="primary" onClick={() => open({ kind: 'policy' })}>
                 <Icon name="plus" />
                 Новая задача
@@ -375,11 +427,26 @@ function App() {
           </div>
           {error && (
             <div className="message error" role="alert">
-              {error} Показаны данные на {timestamp(data.now)}.
+              {error} {!switching && <>Показаны данные на {timestamp(data.now)}.</>}
             </div>
           )}
-          <Content key={page} page={page} data={data} open={open} list={list} audit={view.audit} />
-          {(cursor || before) && (
+          {switching ? (
+            !error && (
+              <div className="card empty" role="status">
+                Загружаем проект {project}…
+              </div>
+            )
+          ) : (
+            <Content
+              key={project + '/' + page}
+              page={page}
+              data={data}
+              open={open}
+              list={list}
+              audit={view.audit}
+            />
+          )}
+          {!switching && (cursor || before) && (
             <div className="tools">
               <button className="secondary" disabled={!before} onClick={() => navigate(cursors.slice(0, -1))}>
                 Новее
@@ -397,7 +464,7 @@ function App() {
         </main>
       </div>
       {notice.text && <Toast {...notice} />}
-      {op && (
+      {!switching && op && (
         <Sheet
           key={instance}
           data={data}

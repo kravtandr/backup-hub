@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  api,
   choices,
   period,
   freshness,
@@ -11,6 +12,50 @@ import {
   taskStatus,
   elapsed,
 } from '../src/data.ts'
+
+test('each client selects its own project and rejects a stale status response', async (t) => {
+  const seen = []
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    const project = options.headers['X-Backup-Project']
+    seen.push({ path, project })
+    if (path === '/v1/projects')
+      return Response.json({ projects: ['shop', 'studio'], defaultProject: 'studio' })
+    return Response.json({ project: project === 'revoked' ? 'studio' : project })
+  })
+  const none = api('', () => {}, '')
+  assert.equal((await none('projects')).defaultProject, 'studio')
+  await assert.rejects(none('status'), { code: 'PROJECT_REQUIRED' })
+  const shop = api('', () => {}, 'shop'),
+    studio = api('', () => {}, 'studio')
+  const results = await Promise.all([
+    shop('status'),
+    studio('status'),
+    shop('runs', 'POST', {}, { 'X-Backup-Project': 'studio' }),
+  ])
+  assert.deepEqual(
+    results.map((x) => x.project),
+    ['shop', 'studio', 'shop'],
+  )
+  assert.deepEqual(
+    seen.map((x) => x.project),
+    [undefined, 'shop', 'studio', 'shop'],
+  )
+  await assert.rejects(api('', () => {}, 'revoked')('status'), { code: 'PROJECT_MISMATCH' })
+})
+
+test('equal source aliases never allow restore targets from another project', () => {
+  const match = { sourceRef: 'docs', repositoryId: 'repo', repositoryRef: 'vault' }
+  const run = { ...match, project: 'shop', policy: 'docs' }
+  const state = {
+    project: 'shop',
+    workers: [
+      { workerId: 'worker', project: 'studio', grants: [{ ...match, targets: [{ ref: 'target' }] }] },
+    ],
+  }
+  assert.deepEqual(choices(state, run), [])
+  state.workers[0].project = 'shop'
+  assert.deepEqual(choices(state, { ...run, project: 'studio' }), [])
+})
 
 test('task attention separates freshness, connectivity, pending policies and incidents', () => {
   const now = '2026-12-26T12:00:00Z'

@@ -415,6 +415,8 @@ function RestoreForm({ op, data, call, open, refresh, execute, busy, dialog }: F
         targetRef: target.ref,
       })
       if (
+        p.run.project !== data.project ||
+        s.project !== data.project ||
         p.run.snapshotId !== s.snapshotId ||
         p.run.workerId !== target.workerId ||
         p.run.targetRef !== target.ref ||
@@ -610,6 +612,7 @@ export function Sheet(props: ActionProps) {
       className="sheet"
       ref={ref}
       aria-labelledby="sheet-title"
+      aria-describedby="sheet-project"
       aria-busy={busy}
       onCancel={(e) => {
         e.preventDefault()
@@ -621,27 +624,30 @@ export function Sheet(props: ActionProps) {
     >
       <section>
         <header>
-          <h2 id="sheet-title" tabIndex={-1}>
-            <Icon
-              name={
-                op.kind === 'policy'
-                  ? 'tasks'
-                  : op.kind === 'notify'
-                    ? 'send'
-                    : op.kind === 'restore'
-                      ? 'history'
-                      : op.kind === 'detail'
-                        ? 'folder'
-                        : op.kind === 'run'
-                          ? 'pulse'
-                          : op.action === 'verify'
-                            ? 'shield'
-                            : 'archive'
-              }
-              size={21}
-            />
-            {title}
-          </h2>
+          <div>
+            <h2 id="sheet-title" tabIndex={-1}>
+              <Icon
+                name={
+                  op.kind === 'policy'
+                    ? 'tasks'
+                    : op.kind === 'notify'
+                      ? 'send'
+                      : op.kind === 'restore'
+                        ? 'history'
+                        : op.kind === 'detail'
+                          ? 'folder'
+                          : op.kind === 'run'
+                            ? 'pulse'
+                            : op.action === 'verify'
+                              ? 'shield'
+                              : 'archive'
+                }
+                size={21}
+              />
+              {title}
+            </h2>
+            <small id="sheet-project">Проект · {props.data.project}</small>
+          </div>
           <button className="icon" aria-label="Закрыть окно" disabled={busy} onClick={() => open(null)}>
             <Icon name="close" />
           </button>

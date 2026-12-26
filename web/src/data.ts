@@ -37,6 +37,7 @@ export type Plan = Policy & {
 }
 export type Run = {
   id: string
+  project: string
   policy: string
   revision: number
   sourceRef: string
@@ -58,6 +59,7 @@ export type Run = {
 }
 export type Incident = {
   id: string
+  project: string
   kind: string
   subject: string
   code: string
@@ -67,6 +69,7 @@ export type Incident = {
   runId?: string
   count: number
 }
+export type Projects = { defaultProject: string; projects: string[] }
 export type Overview = {
   now: string
   project: string
@@ -175,17 +178,20 @@ export function tested(state: Overview, p: Plan) {
   )
 }
 export function choices(state: Overview, r: Run) {
+  if (r.project !== state.project) return []
   const policy = state.policies?.find((p) => p.name === r.policy)
-  return state.workers.flatMap((w) =>
-    w.grants.flatMap((g) =>
-      (!policy || g.sourceKind === policy.sourceKind) &&
-      g.sourceRef === r.sourceRef &&
-      g.repositoryId === r.repositoryId &&
-      g.repositoryRef === r.repositoryRef
-        ? g.targets.map((t) => ({ ...t, workerId: w.workerId, online: workerOnline(state, w) }))
-        : [],
-    ),
-  )
+  return state.workers
+    .filter((w) => w.project === state.project)
+    .flatMap((w) =>
+      w.grants.flatMap((g) =>
+        (!policy || g.sourceKind === policy.sourceKind) &&
+        g.sourceRef === r.sourceRef &&
+        g.repositoryId === r.repositoryId &&
+        g.repositoryRef === r.repositoryRef
+          ? g.targets.map((t) => ({ ...t, workerId: w.workerId, online: workerOnline(state, w) }))
+          : [],
+      ),
+    )
 }
 export const kinds = {
   backup: 'Резервная копия',
@@ -202,6 +208,9 @@ export const states = {
   unknown: 'Нужна проверка',
 }
 export const descriptions: Record<string, string> = {
+  PROJECT_REQUIRED: 'Сначала выберите проект.',
+  INVALID_PROJECT: 'Проверьте доступ к выбранному проекту.',
+  PROJECT_MISMATCH: 'Проект в ответе не совпал с выбранным. Обновите панель.',
   INVALID_NAME: 'Используйте строчные латинские буквы, цифры, точку, дефис и подчёркивание.',
   INVALID_INTERVAL: 'Проверьте минимальный интервал и допустимый возраст копии.',
   STALE_REVISION: 'Задача уже изменена. Откройте её заново.',
@@ -254,8 +263,9 @@ export type API = <T>(
   body?: unknown,
   headers?: Record<string, string>,
 ) => Promise<T>
-export function api(token: string, onDemo: () => void): API {
+export function api(token: string, onDemo: () => void, project: string): API {
   return async <T>(path: string, method = 'GET', body?: unknown, headers?: Record<string, string>) => {
+    if (path !== 'projects' && !project) throw new RequestError('PROJECT_REQUIRED')
     const res = await fetch('/v1/' + path, {
       method,
       cache: 'no-store',
@@ -266,6 +276,7 @@ export function api(token: string, onDemo: () => void): API {
         'X-Backup-Hub': 'console',
         ...(token ? { Authorization: 'Bearer ' + token } : {}),
         ...headers,
+        ...(path === 'projects' ? {} : { 'X-Backup-Project': project }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     }).catch(() => {
@@ -276,6 +287,7 @@ export function api(token: string, onDemo: () => void): API {
       throw new RequestError('NETWORK')
     })
     if (!res.ok) throw new RequestError(value.code || 'NETWORK')
+    if (path === 'status' && value?.project !== project) throw new RequestError('PROJECT_MISMATCH')
     return value as T
   }
 }

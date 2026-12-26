@@ -339,8 +339,47 @@ nav .count {
   color: var(--ink);
   font-size: 14px;
 }
-.project svg:last-of-type {
+.breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.breadcrumb svg {
   color: #af9fa9;
+}
+.picker {
+  position: relative;
+  min-width: 0;
+  max-width: min(32vw, 320px);
+}
+.picker select {
+  appearance: none;
+  width: auto;
+  max-width: 100%;
+  field-sizing: content;
+  text-overflow: ellipsis;
+  color: var(--plum);
+  background-color: var(--plum-light);
+  margin: 0;
+  font-size: 14px;
+  font-weight: 620;
+  cursor: pointer;
+  padding: 6px 32px 6px 12px;
+  min-height: 34px;
+  border: 1px solid #ebdfe7;
+  box-shadow: none;
+}
+.picker select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.picker svg {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--plum);
 }
 .barRight {
   font-variant-numeric: tabular-nums;
@@ -823,6 +862,9 @@ nav .count {
 .sheet header h2 {
   font-size: 20px;
 }
+#sheet-project {
+  margin: 4px 0 0 31px;
+}
 .sheet footer {
   margin-top: 24px;
   justify-content: flex-end;
@@ -1226,6 +1268,12 @@ input[type='radio']:focus {
     font-size: 13px;
     max-width: 20vw;
   }
+  .breadcrumb {
+    display: none;
+  }
+  .picker select {
+    font-size: 13.5px;
+  }
   .demo {
     font-size: 11px;
     padding: 3px 6px;
@@ -1487,10 +1535,6 @@ input[type='radio']:focus {
   }
 }
 @media (max-width: 370px) {
-  .project svg,
-  .project span {
-    display: none;
-  }
   .brand {
     font-size: 19px;
   }
@@ -1525,6 +1569,7 @@ input[type='radio']:focus {
   }
 }
 @media (hover: none) and (pointer: coarse) {
+  .picker select,
   .icon,
   .secondary,
   .primary,

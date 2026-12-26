@@ -51,9 +51,19 @@ func demo(parent context.Context, port int, out io.Writer) error {
 		return err
 	}
 	var hc config.Hub
-	var wc config.Worker
+	var wc, other config.Worker
 	var cc config.Client
-	for path, cfg := range map[string]any{"hub/hub.json": &hc, "worker/worker.json": &wc, "owner/client.json": &cc} {
+	if err = config.Load(filepath.Join(home, "owner/client.json"), &cc); err != nil {
+		return err
+	}
+	shop := filepath.Join(home, "shop")
+	if err = config.InitProject(filepath.Join(home, "authority"), shop, cc.URL, "shop", "worker-shop", "shop-bot", "owner"); err != nil {
+		return err
+	}
+	if err = os.Rename(filepath.Join(shop, "shop.json"), filepath.Join(home, "hub/projects/shop.json")); err != nil {
+		return err
+	}
+	for path, cfg := range map[string]any{"hub/hub.json": &hc, "worker/worker.json": &wc, "shop/worker/worker.json": &other} {
 		if err = config.Load(filepath.Join(home, path), cfg); err != nil {
 			return err
 		}
@@ -81,6 +91,18 @@ func demo(parent context.Context, port int, out io.Writer) error {
 	if err = data.Validate(); err != nil {
 		return err
 	}
+	// The same policy and source names must resolve to distinct snapshots.
+	second, err := fixture.Seed(parent, shop)
+	if err != nil {
+		return err
+	}
+	second.Project, second.ID, second.URL, second.TLS = other.Project, other.ID, other.URL, other.TLS
+	if err = os.WriteFile(filepath.Join(shop, "files", "proof.txt"), []byte("Shop documents\n"), 0600); err != nil {
+		return err
+	}
+	if err = second.Validate(); err != nil {
+		return err
+	}
 	db, err := store.Open(hc.DB)
 	if err != nil {
 		return err
@@ -98,7 +120,7 @@ func demo(parent context.Context, port int, out io.Writer) error {
 	ctx, cancel := context.WithCancel(parent)
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
-	stop := make(chan error, 4)
+	stop := make(chan error, 6)
 	spawn := func(f func() error) {
 		wg.Go(func() {
 			err := f()
@@ -110,11 +132,13 @@ func demo(parent context.Context, port int, out io.Writer) error {
 	}
 	spawn(func() error { return runPanel(ctx, h, api) })
 	spawn(func() error { return serveWorker(ctx, data) })
+	spawn(func() error { return serveWorker(ctx, second) })
 	spawn(func() error {
 		handler := h.Handler(web.Bundle())
 		return serve(ctx, server(demoAccess(handler, local.Addr().String(), token)), local, false)
 	})
-	spawn(func() error { return seedDemo(ctx, cl, data) })
+	spawn(func() error { return seedDemo(ctx, cl, data, 3) })
+	spawn(func() error { return seedDemo(ctx, cl, second, 1) })
 	fmt.Fprintln(out, "Backup Hub demo     http://"+local.Addr().String())
 	fmt.Fprintln(out, "Temporary CLI       "+filepath.Join(filepath.Dir(cc.TokenFile), "client.json"))
 	fmt.Fprintln(out, "Local synthetic data only. Stop with Ctrl+C to discard this sandbox.")
@@ -145,11 +169,11 @@ func demoAccess(next http.Handler, host, token string) http.Handler {
 	})
 }
 
-func seedDemo(ctx context.Context, c *client.Client, data config.Worker) error {
+func seedDemo(ctx context.Context, c *client.Client, data config.Worker, count int) error {
 	ready := func(check func([]model.Plan) bool) error {
-		until := time.Now().Add(25 * time.Second)
+		until := time.Now().Add(45 * time.Second)
 		for time.Now().Before(until) {
-			status, err := c.Do(ctx, "status", client.Args{})
+			status, err := c.Do(ctx, "status", client.Args{Project: data.Project})
 			var res struct {
 				Workers  []model.Inventory `json:"workers"`
 				Policies []model.Plan      `json:"policies"`
@@ -168,19 +192,29 @@ func seedDemo(ctx context.Context, c *client.Client, data config.Worker) error {
 	if err := ready(func([]model.Plan) bool { return true }); err != nil {
 		return err
 	}
-	for i, src := range data.Sources[:3] {
-		p := fixture.Plan(data).Policy
+	manifest := model.ProjectManifest{APIVersion: model.Version, Project: data.Project}
+	for i, src := range data.Sources[:count] {
+		p := fixture.Plan(data).BackupSpec
 		p.SourceRef = src.Ref
 		p.Name = src.Ref
 		p.Interval = []string{"PT6H", "PT1H", "P1D"}[i]
 		p.MaxRecoveryPointAge = []string{"PT8H", "PT2H", "PT30H"}[i]
 		p.RestoreTest = &model.RestoreTest{TargetRef: "sandbox", Interval: "P7D"}
-		if _, err := c.Do(ctx, "policy-apply", client.Args{Policy: p}); err != nil {
-			return err
-		}
+		manifest.Policies = append(manifest.Policies, p)
+	}
+	raw, err := c.Do(ctx, "project-preview", client.Args{Manifest: manifest})
+	if err != nil {
+		return err
+	}
+	var preview model.ProjectPreview
+	if err = json.Unmarshal(raw, &preview); err != nil {
+		return err
+	}
+	if _, err = c.Do(ctx, "project-apply", client.Args{Manifest: manifest, ManifestRevision: preview.ExpectedRevision}); err != nil {
+		return err
 	}
 	if err := ready(func(plans []model.Plan) bool {
-		if len(plans) < 3 {
+		if len(plans) < count {
 			return false
 		}
 		for _, v := range plans {
@@ -192,8 +226,8 @@ func seedDemo(ctx context.Context, c *client.Client, data config.Worker) error {
 	}); err != nil {
 		return err
 	}
-	for _, src := range data.Sources[:3] {
-		if _, err := c.Do(ctx, "backup", client.Args{Name: src.Ref, Key: model.ID("demo")}); err != nil {
+	for _, src := range data.Sources[:count] {
+		if _, err := c.Do(ctx, "backup", client.Args{Project: data.Project, Name: src.Ref, Key: model.ID("demo")}); err != nil {
 			return err
 		}
 	}
