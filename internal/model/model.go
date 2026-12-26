@@ -56,8 +56,19 @@ type RestoreTest struct {
 }
 
 type Policy struct {
-	APIVersion          string       `json:"apiVersion"`
-	Project             string       `json:"project"`
+	APIVersion string `json:"apiVersion"`
+	Project    string `json:"project"`
+	BackupSpec
+}
+
+// A manifest declares the project exactly once. A nested job cannot select
+// another project, worker, host path or storage endpoint.
+type ProjectManifest struct {
+	APIVersion string       `json:"apiVersion"`
+	Project    string       `json:"project"`
+	Policies   []BackupSpec `json:"policies"`
+}
+type BackupSpec struct {
 	Name                string       `json:"name"`
 	SourceRef           string       `json:"sourceRef"`
 	RepositoryRef       string       `json:"repositoryRef"`
@@ -76,6 +87,26 @@ type Plan struct {
 	CreatedAt    time.Time `json:"createdAt"`
 	UpdatedAt    time.Time `json:"updatedAt"`
 	AckRevision  int       `json:"ackRevision"`
+}
+
+type PolicyPreview struct {
+	Changed          bool  `json:"changed"`
+	Previous         *Plan `json:"previous"`
+	Next             Plan  `json:"next"`
+	ExpectedRevision int   `json:"expectedRevision"`
+}
+
+type ProjectPreview struct {
+	Project          string          `json:"project"`
+	Changed          bool            `json:"changed"`
+	ExpectedRevision string          `json:"expectedRevision"`
+	Changes          []PolicyPreview `json:"changes"`
+}
+
+type Projects struct {
+	APIVersion string   `json:"apiVersion"`
+	Default    string   `json:"defaultProject"`
+	Projects   []string `json:"projects"`
 }
 
 type Target struct {
@@ -250,8 +281,9 @@ type Audit struct {
 	Detail  string    `json:"detail,omitempty"`
 }
 type APIError struct {
-	Code      string `json:"code"`
-	Retryable bool   `json:"retryable"`
+	Code        string `json:"code"`
+	Retryable   bool   `json:"retryable"`
+	PolicyIndex *int   `json:"policyIndex,omitempty"`
 }
 
 func (e APIError) Error() string { return fmt.Sprintf("backup hub: %s", e.Code) }

@@ -455,7 +455,7 @@ func TestMCP(t *testing.T) {
 	defer session.Close()
 	list, err := session.ListTools(ctx, nil)
 	must(t, err)
-	if len(list.Tools) != 12 {
+	if len(list.Tools) != 15 {
 		t.Fatal("missing MCP contracts")
 	}
 	for _, tool := range list.Tools {
@@ -472,6 +472,58 @@ func TestMCP(t *testing.T) {
 	must(t, err)
 	if got.IsError {
 		t.Fatalf("policy: %+v", got.Content[0])
+	}
+	call := func(name string, args any, dst any) {
+		t.Helper()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		must(t, err)
+		if res.IsError || res.StructuredContent == nil {
+			t.Fatal("failed MCP call", name, res.Content)
+		}
+		raw, err := json.Marshal(res.StructuredContent)
+		must(t, err)
+		must(t, json.Unmarshal(raw, dst))
+	}
+	var projects model.Projects
+	call("projects_list", map[string]any{}, &projects)
+	if len(projects.Projects) != 1 || projects.Default != "studio" {
+		t.Fatal("unscoped directory", projects)
+	}
+	var manifest model.ProjectManifest
+	file, err := os.ReadFile("../../examples/backup-hub.json")
+	must(t, err)
+	must(t, config.Decode(bytes.NewReader(file), &manifest))
+	var diff model.ProjectPreview
+	call("project_preview", manifest, &diff)
+	if len(diff.Changes) != 1 || !model.Digest(diff.ExpectedRevision) || diff.Changes[0].Next.Name != "documents" {
+		t.Fatal(diff)
+	}
+	call("project_apply", map[string]any{"manifest": manifest, "expectedRevision": diff.ExpectedRevision}, &diff)
+	r.sync()
+	r.sync()
+	var status struct{ Policies []model.Plan }
+	call("status", map[string]any{"project": "studio"}, &status)
+	if len(status.Policies) != 1 || status.Policies[0].AckRevision != 1 {
+		t.Fatal(status)
+	}
+	var run model.Run
+	call("backup_run", map[string]any{"project": "studio", "policy": "documents", "idempotencyKey": "mcp-project"}, &run)
+	r.sync()
+	r.step(true)
+	r.sync()
+	call("runs_get", map[string]any{"project": "studio", "id": run.ID}, &run)
+	if !run.Full() || run.Project != "studio" {
+		t.Fatal(run)
+	}
+	var restore model.RestorePreview
+	call("restore_preview", map[string]any{"project": "studio", "policy": "documents", "workerId": "worker-one", "targetRef": "sandbox", "snapshotId": run.SnapshotID}, &restore)
+	if restore.Run.Project != "studio" || restore.Run.Kind != "test" {
+		t.Fatal(restore)
+	}
+	got, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "status", Arguments: map[string]any{"project": "other"}})
+	must(t, err)
+	if !got.IsError {
+		t.Fatal("MCP changed the project scope")
 	}
 }
 func TestPrivateBootstrap(t *testing.T) {

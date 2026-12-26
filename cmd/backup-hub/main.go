@@ -41,10 +41,11 @@ const usage = `backup-hub — encrypted backups and isolated restores
   hub --config hub.json                      HTTPS control plane
   worker --config worker.json                outbound mTLS worker
   mcp --config client.json                   stdio server
-  ctl --config client.json COMMAND           JSON CLI
+  ctl --config client.json [--project ID] COMMAND  JSON CLI
 
 Commands:
-  status | capabilities | policies | incidents | audit
+  projects | status | capabilities | policies | incidents | audit
+  project-preview FILE | project-apply FILE EXPECTED_REVISION  (FILE may be -)
   snapshots [POLICY [BEFORE_RUN]] | runs [POLICY [BEFORE_RUN]] | run ID | incident ID
   policy-preview FILE | policy-apply FILE EXPECTED_REVISION  (FILE may be -)
   backup POLICY IDEMPOTENCY_KEY | verify POLICY IDEMPOTENCY_KEY
@@ -148,6 +149,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	path := fs.String("config", "", "configuration file")
+	var project string
+	if args[0] == "ctl" {
+		fs.StringVar(&project, "project", "", "project ID for this request (required for multi-project access)")
+	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -184,20 +189,20 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if args[0] == "mcp" {
 			return cl.MCP().Run(ctx, &mcp.StdioTransport{})
 		}
-		return ctl(ctx, cl, fs.Args(), out)
+		return ctl(ctx, cl, project, fs.Args(), out)
 	default:
 		return errors.New(usage)
 	}
 }
 
-func ctl(ctx context.Context, c *client.Client, args []string, out io.Writer) error {
+func ctl(ctx context.Context, c *client.Client, project string, args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
-	a := client.Args{}
+	a := client.Args{Project: project}
 	command := args[0]
 	switch command {
-	case "status", "capabilities", "policies", "incidents", "audit":
+	case "projects", "status", "capabilities", "policies", "incidents", "audit":
 		if len(args) != 1 {
 			return errors.New(usage)
 		}
@@ -222,11 +227,18 @@ func ctl(ctx context.Context, c *client.Client, args []string, out io.Writer) er
 		}
 		a.Name = args[1]
 		a.Key = args[2]
-	case "policy-preview", "policy-apply":
-		if command == "policy-preview" && len(args) != 2 || command == "policy-apply" && len(args) != 3 {
+	case "policy-preview", "policy-apply", "project-preview", "project-apply":
+		apply := command == "policy-apply" || command == "project-apply"
+		if !apply && len(args) != 2 || apply && len(args) != 3 {
 			return errors.New(usage)
 		}
-		if len(args) == 3 {
+		var dst any = &a.Policy
+		if command == "project-preview" || command == "project-apply" {
+			dst = &a.Manifest
+			if apply {
+				a.ManifestRevision = args[2]
+			}
+		} else if apply {
 			n, err := strconv.Atoi(args[2])
 			if err != nil || n < 0 {
 				return errors.New("invalid revision")
@@ -242,8 +254,8 @@ func ctl(ctx context.Context, c *client.Client, args []string, out io.Writer) er
 			}
 			defer input.Close()
 		}
-		if err := config.Decode(input, &a.Policy); err != nil {
-			return fmt.Errorf("invalid policy: %w", err)
+		if err := config.Decode(input, dst); err != nil {
+			return errors.New("invalid backup declaration")
 		}
 	case "restore-preview":
 		if len(args) != 5 {

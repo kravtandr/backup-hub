@@ -58,5 +58,5 @@ func Seed(ctx context.Context, root string) (config.Worker, error) {
 }
 func Plan(c config.Worker) model.Plan {
 	return model.Plan{WorkerID: c.ID, RepositoryID: c.Repositories[0].ID, SourceKind: c.Sources[0].Kind, Revision: 1,
-		Policy: model.Policy{APIVersion: model.Version, Project: c.Project, Name: "documents", SourceRef: "documents", RepositoryRef: "vault", Interval: "PT6H", MaxRecoveryPointAge: "PT8H", RetentionRef: "keep-30d"}}
+		Policy: model.Policy{APIVersion: model.Version, Project: c.Project, BackupSpec: model.BackupSpec{Name: "documents", SourceRef: "documents", RepositoryRef: "vault", Interval: "PT6H", MaxRecoveryPointAge: "PT8H", RetentionRef: "keep-30d"}}}
 }

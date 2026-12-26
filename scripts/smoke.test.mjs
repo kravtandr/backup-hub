@@ -134,10 +134,20 @@ test('packaged Hub, console, agent, offline primary and real standby restore', a
   for (const path of assets) assert.equal((await request(port, ca, path)).status, 200)
   assert.equal((await request(port, ca, '/v1/status')).status, 401)
   await until(() => cli('capabilities').workers[0]?.grants.length, 'worker inventory')
+  assert.deepEqual(cli('projects').projects, ['studio'])
+  assert.equal(cli('--project', 'studio', 'status').project, 'studio')
   const file = 'examples/documents.json'
   const preview = cli('policy-preview', file)
   assert.equal(preview.expectedRevision, 0)
-  const plan = cli('policy-apply', file, '0')
+  const manifest = 'examples/backup-hub.json'
+  const diff = cli('project-preview', manifest)
+  assert.equal(diff.project, 'studio')
+  assert.equal(diff.changed, true)
+  assert.equal(cli('policies').length, 0)
+  const applied = cli('project-apply', manifest, diff.expectedRevision)
+  const plan = applied.changes[0].next
+  assert.equal(plan.revision, 1)
+  assert.equal(cli('project-apply', manifest, diff.expectedRevision).changed, false)
   assert.equal(cli('policy-apply', file, '0').revision, plan.revision)
   await until(() => cli('policies')[0].ackRevision === plan.revision, 'policy receipt')
   const first = cli('backup', 'documents', 'first-documents')

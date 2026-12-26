@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Backup Hub",
-    "version": "1.0.0",
-    "description": "Project-scoped control API. Worker synchronization is private and requires separate mTLS credentials."
+    "version": "1.1.0",
+    "description": "List the projects granted to the current credential first. Each request is scoped independently. Multiple grants require an explicit X-Backup-Project header on all operations except listProjects. Worker synchronization requires separate mTLS credentials."
   },
   "security": [
     {
@@ -495,6 +495,12 @@
           },
           "retryable": {
             "type": "boolean"
+          },
+          "policyIndex": {
+            "description": "Zero-based index in the rejected manifest's policies array, when applicable.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 127
           }
         },
         "required": [
@@ -803,10 +809,304 @@
           "delivery"
         ],
         "additionalProperties": false
+      },
+      "Projects": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {
+            "const": "backup-hub/v1"
+          },
+          "defaultProject": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "apiVersion",
+          "defaultProject",
+          "projects"
+        ],
+        "additionalProperties": false
+      },
+      "BackupSpec": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+          },
+          "sourceRef": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+          },
+          "repositoryRef": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+          },
+          "interval": {
+            "type": "string",
+            "pattern": "^P([0-9]{1,4}D|T[0-9]{1,7}[HMS])$"
+          },
+          "maxRecoveryPointAge": {
+            "type": "string",
+            "pattern": "^P([0-9]{1,4}D|T[0-9]{1,7}[HMS])$"
+          },
+          "retentionRef": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+          },
+          "restoreTest": {
+            "type": "object",
+            "properties": {
+              "targetRef": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+              },
+              "interval": {
+                "type": "string",
+                "pattern": "^P([0-9]{1,4}D|T[0-9]{1,7}[HMS])$"
+              }
+            },
+            "required": [
+              "targetRef",
+              "interval"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "name",
+          "sourceRef",
+          "repositoryRef",
+          "interval",
+          "maxRecoveryPointAge",
+          "retentionRef"
+        ],
+        "additionalProperties": false
+      },
+      "ProjectManifest": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {
+            "const": "backup-hub/v1"
+          },
+          "project": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+          },
+          "policies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BackupSpec"
+            },
+            "minItems": 1,
+            "maxItems": 128
+          }
+        },
+        "required": [
+          "apiVersion",
+          "project",
+          "policies"
+        ],
+        "additionalProperties": false
+      },
+      "ProjectPreview": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "expectedRevision": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Preview"
+            }
+          }
+        },
+        "required": [
+          "project",
+          "changed",
+          "expectedRevision",
+          "changes"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "parameters": {
+      "Project": {
+        "name": "X-Backup-Project",
+        "in": "header",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+        },
+        "description": "Required for credentials with multiple grants. Must agree with the path and declaration. Do not use a project query parameter."
       }
     }
   },
   "paths": {
+    "/v1/projects": {
+      "get": {
+        "operationId": "listProjects",
+        "summary": "List projects authorized for this identity. Does not change subsequent requests.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Projects"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected or operation unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{project}/preview": {
+      "post": {
+        "operationId": "previewProject",
+        "summary": "Preview one project manifest without making changes. Omitted tasks remain untouched.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          },
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+            },
+            "description": "Project-scoped identifier"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectManifest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPreview"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected or operation unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{project}": {
+      "put": {
+        "operationId": "applyProject",
+        "summary": "Apply the reviewed manifest atomically. A retry of already satisfied intent makes no changes. Wait for individual worker acknowledgments.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          },
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+            },
+            "description": "Project-scoped identifier"
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "Quoted expectedRevision from previewProject for the same declaration.",
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[a-f0-9]{64}\"$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectManifest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPreview"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected or operation unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/status": {
       "get": {
         "operationId": "status",
@@ -832,7 +1132,12 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          }
+        ]
       }
     },
     "/v1/capabilities": {
@@ -860,7 +1165,12 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          }
+        ]
       }
     },
     "/v1/policies": {
@@ -891,7 +1201,12 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          }
+        ]
       }
     },
     "/v1/policies/preview": {
@@ -929,7 +1244,12 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          }
+        ]
       }
     },
     "/v1/policies/{project}/{name}": {
@@ -937,6 +1257,9 @@
         "operationId": "applyPolicy",
         "summary": "Create or update a policy. Repeat unchanged input safely.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          },
           {
             "name": "If-Match",
             "in": "header",
@@ -1007,6 +1330,9 @@
         "summary": "Queue a backup or full repository verification",
         "parameters": [
           {
+            "$ref": "#/components/parameters/Project"
+          },
+          {
             "name": "Idempotency-Key",
             "in": "header",
             "required": true,
@@ -1073,6 +1399,9 @@
         "summary": "Last 500 runs (up to 500, newest first)",
         "parameters": [
           {
+            "$ref": "#/components/parameters/Project"
+          },
+          {
             "name": "policy",
             "in": "query",
             "required": false,
@@ -1125,6 +1454,9 @@
         "summary": "Last 500 confirmed backup runs (up to 500, newest first)",
         "parameters": [
           {
+            "$ref": "#/components/parameters/Project"
+          },
+          {
             "name": "policy",
             "in": "query",
             "required": false,
@@ -1176,6 +1508,9 @@
         "operationId": "getRun",
         "summary": "Read progress or outcome",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          },
           {
             "name": "id",
             "in": "path",
@@ -1271,7 +1606,12 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          }
+        ]
       }
     },
     "/v1/restores/{id}/execute": {
@@ -1279,6 +1619,9 @@
         "operationId": "executeRestore",
         "summary": "Run a previously reviewed plan once. No production cutover.",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          },
           {
             "name": "id",
             "in": "path",
@@ -1342,7 +1685,12 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          }
+        ]
       }
     },
     "/v1/incidents/{id}": {
@@ -1350,6 +1698,9 @@
         "operationId": "getIncident",
         "summary": "Inspect an alert",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          },
           {
             "name": "id",
             "in": "path",
@@ -1413,7 +1764,12 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          }
+        ]
       }
     },
     "/v1/notification-profiles/{id}/test": {
@@ -1421,6 +1777,9 @@
         "operationId": "testNotification",
         "summary": "Queue a test in the owner-configured chat (owner)",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/Project"
+          },
           {
             "name": "id",
             "in": "path",

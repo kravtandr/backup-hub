@@ -36,27 +36,43 @@ func New(cfg config.Client) (*Client, error) {
 }
 
 type Args struct {
-	Policy   model.Policy
-	Revision int
-	Key      string
-	Name     string
-	ID       string
-	Before   string
-	Restore  model.RestoreRequest
+	Project          string
+	Manifest         model.ProjectManifest
+	ManifestRevision string
+	Policy           model.Policy
+	Revision         int
+	Key              string
+	Name             string
+	ID               string
+	Before           string
+	Restore          model.RestoreRequest
 }
 type request struct {
-	method, path string
-	payload      any
-	rev          int
-	key          string
+	method, path    string
+	payload         any
+	rev             int
+	projectRevision string
+	key             string
 }
 
 func route(action string, a Args) (request, error) {
 	read := func(path string) request { return request{method: "GET", path: path} }
 	invalid := errors.New("invalid operation arguments")
 	switch action {
-	case "status", "capabilities", "policies", "incidents", "audit":
+	case "projects", "status", "capabilities", "policies", "incidents", "audit":
 		return read(action), nil
+	case "project-preview", "project-apply":
+		if !model.Name(a.Manifest.Project) {
+			return request{}, invalid
+		}
+		path := "projects/" + a.Manifest.Project
+		if action == "project-preview" {
+			return request{method: "POST", path: path + "/preview", payload: a.Manifest}, nil
+		}
+		if !model.Digest(a.ManifestRevision) {
+			return request{}, invalid
+		}
+		return request{method: "PUT", path: path, payload: a.Manifest, projectRevision: a.ManifestRevision}, nil
 	case "runs", "snapshots":
 		query := url.Values{}
 		if a.Name != "" {
@@ -108,6 +124,18 @@ func route(action string, a Args) (request, error) {
 }
 
 func (c *Client) Do(ctx context.Context, action string, a Args) (json.RawMessage, error) {
+	project := a.Project
+	if project == "" {
+		switch action {
+		case "policy-preview", "policy-apply":
+			project = a.Policy.Project
+		case "project-preview", "project-apply":
+			project = a.Manifest.Project
+		}
+	}
+	if project != "" && !model.Name(project) {
+		return nil, errors.New("invalid project")
+	}
 	spec, err := route(action, a)
 	if err != nil {
 		return nil, err
@@ -124,11 +152,17 @@ func (c *Client) Do(ctx context.Context, action string, a Args) (json.RawMessage
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
+	if project != "" {
+		req.Header.Set("X-Backup-Project", project)
+	}
 	if spec.key != "" {
 		req.Header.Set("Idempotency-Key", spec.key)
 	}
 	if spec.rev > 0 {
 		req.Header.Set("If-Match", fmt.Sprintf("\"%d\"", spec.rev))
+	}
+	if spec.projectRevision != "" {
+		req.Header.Set("If-Match", `"`+spec.projectRevision+`"`)
 	}
 	res, err := c.http.Do(req)
 	if err != nil {

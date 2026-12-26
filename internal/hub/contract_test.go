@@ -15,6 +15,36 @@ import (
 	"github.com/kravtandr/backup-hub/internal/store"
 )
 
+func TestUnambiguousProjectSelection(t *testing.T) {
+	multi := config.Actor{ID: "owner", Project: "shop", Projects: []string{"studio"}, Role: "owner"}
+	for _, test := range []struct {
+		path string
+		head []string
+		want string
+	}{
+		{"/v1/status", nil, "PROJECT_REQUIRED"},
+		{"/v1/status", []string{"shop"}, "shop"},
+		{"/v1/status", []string{"studio"}, "studio"},
+		{"/v1/status", []string{"shop", "studio"}, "INVALID_PROJECT"},
+		{"/v1/status", []string{"shop,studio"}, "INVALID_PROJECT"},
+		{"/v1/status?project=studio", []string{"shop"}, "INVALID_PROJECT"},
+		{"/v1/status", []string{"other"}, "FORBIDDEN"},
+	} {
+		req := httptest.NewRequest("GET", test.path, nil)
+		for _, v := range test.head {
+			req.Header.Add("X-Backup-Project", v)
+		}
+		a, err := scope(multi, req, false)
+		got := a.Project
+		if err != nil {
+			got = err.Error()
+		}
+		if got != test.want {
+			t.Fatalf("scope %s: got %s, want %s", test.path, got, test.want)
+		}
+	}
+}
+
 func TestPublicContract(t *testing.T) {
 	handler := (&Hub{}).Handler(nil)
 	q := httptest.NewRecorder()
@@ -49,7 +79,7 @@ func TestPublicContract(t *testing.T) {
 			}
 		}
 	}
-	if len(ids) != 15 {
+	if len(ids) != 18 {
 		t.Fatalf("unexpected operation count %d", len(ids))
 	}
 	var check func(reflect.Type, map[string]bool)
@@ -68,6 +98,8 @@ func TestPublicContract(t *testing.T) {
 		}
 	}
 	for name, value := range map[string]any{
+		"Projects": model.Projects{}, "ProjectManifest": model.ProjectManifest{}, "BackupSpec": model.BackupSpec{},
+		"ProjectPreview": model.ProjectPreview{}, "Preview": model.PolicyPreview{},
 		"Policy": model.Policy{}, "Plan": model.Plan{}, "Target": model.Target{}, "Grant": model.Grant{},
 		"Inventory": model.Inventory{}, "Run": model.Run{}, "RestorePreview": model.RestorePreview{}, "Incident": model.Incident{},
 		"IncidentDetail": model.IncidentDetail{}, "Audit": model.Audit{}, "Error": model.APIError{},
@@ -87,7 +119,7 @@ func TestUnusableSuccessIsNotARecoveryPoint(t *testing.T) {
 	h, clock, _ := alertsHarness(t)
 	err := h.DB.Within(func(tx *store.Tx) error {
 		c := call{tx: tx, actor: config.Actor{ID: "west", Project: "shop"}, now: *clock, h: h}
-		p := model.Plan{Policy: model.Policy{Name: "orders", Project: "shop", MaxRecoveryPointAge: "PT1H"}, WorkerID: "west", Revision: 1}
+		p := model.Plan{Policy: model.Policy{Project: "shop", BackupSpec: model.BackupSpec{Name: "orders", MaxRecoveryPointAge: "PT1H"}}, WorkerID: "west", Revision: 1}
 		tx.Put("plans", c.key(p.Name), p)
 		at := *clock
 		future, zero := at.Add(time.Hour), time.Time{}
@@ -131,7 +163,7 @@ func TestSnapshotPagesPreserveHistoryAndProject(t *testing.T) {
 			}
 			return list.([]model.Run)
 		}
-		plan := model.Plan{Policy: model.Policy{Name: "orders", Project: "shop"}, Revision: 1}
+		plan := model.Plan{Policy: model.Policy{Project: "shop", BackupSpec: model.BackupSpec{Name: "orders"}}, Revision: 1}
 		at := clock.Truncate(time.Second)
 		for i := 0; i < 511; i++ {
 			when := at.Add(time.Duration(i) * time.Microsecond)

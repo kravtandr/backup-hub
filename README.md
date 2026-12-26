@@ -74,6 +74,21 @@ bhctl snapshots documents
 
 If the response is lost, retry with the same key. Use a new key for a new operation. After the first successful backup, the worker runs its first scheduled restore test automatically. Look for `latest.documents.test` in `status` and compare its `snapshotId` with the backup's snapshot ID. [Restore data and verify the result](docs/recovery.md).
 
+## Projects and agent configuration
+
+One Hub serves multiple projects. [Register each additional project](docs/operations.md#второй-проект-на-том-же-hub) once with `project-init`. Keep each project's worker identity, repository credentials and agent token separate. Place [`backup-hub.json`](examples/backup-hub.json) in the application repository. The file contains resource names and schedules, never credentials.
+
+The agent calls `projects_list`, checks `capabilities` and `status` for the requested project, then sends the entire declaration to `project_preview`. For intended changes it calls `project_apply` with the original `manifest` and the top-level `expectedRevision` string. All listed jobs are validated and saved together. Omitted jobs keep running. Wait for each worker's acknowledgment and verify the first restore. [Project contract and examples](docs/projects.md).
+
+For the local example above, inspect the same job as a project declaration.
+
+```sh
+bhctl projects
+bhctl --project studio project-preview examples/backup-hub.json
+```
+
+With multi-project credentials, select the project on each call using `--project` in the CLI, `project` in MCP or `X-Backup-Project` over HTTP. The directory is available without a selection. A declaration already identifies its project.
+
 ## Connect an agent
 
 Launch the local MCP server over stdio from a trusted client. Use the absolute path to `.build/backup-hub` as the executable. Pass `mcp`, `--config` and the absolute path to `agent/client.json` as arguments. For routine operations the agent only needs the `agent` directory.

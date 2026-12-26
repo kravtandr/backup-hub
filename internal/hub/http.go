@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -61,7 +62,12 @@ func reject(w http.ResponseWriter, err error) {
 	if !errors.As(err, &e) {
 		e = fault{500, "INTERNAL_ERROR"}
 	}
-	response(w, e.Status, model.APIError{Code: e.Code, Retryable: e.Status >= 500 || e.Status == 429})
+	problem := model.APIError{Code: e.Code, Retryable: e.Status >= 500 || e.Status == 429}
+	var detail manifestError
+	if errors.As(err, &detail) {
+		problem.PolicyIndex = &detail.index
+	}
+	response(w, e.Status, problem)
 }
 
 type call struct {
@@ -113,6 +119,28 @@ func (h *Hub) worker(r *http.Request) (config.Actor, error) {
 	return config.Actor{}, denied
 }
 
+// Resolve scope independently for every request. A multi-project token has
+// no implicit working project. Workers are pinned by their certificate.
+func scope(a config.Actor, r *http.Request, directory bool) (config.Actor, error) {
+	values := r.Header.Values("X-Backup-Project")
+	if r.URL.Query().Has("project") || len(values) > 1 || len(values) == 1 && (!model.Name(values[0]) || a.Role == "worker") {
+		return config.Actor{}, bad("INVALID_PROJECT")
+	}
+	if len(values) == 0 {
+		if len(a.Projects) > 0 && !directory {
+			return config.Actor{}, bad("PROJECT_REQUIRED")
+		}
+		return a, nil
+	}
+	if values[0] != a.Project && !slices.Contains(a.Projects, values[0]) {
+		return config.Actor{}, denied
+	}
+	if !directory {
+		a.Project = values[0]
+	}
+	return a, nil
+}
+
 func (h *Hub) Handler(web fs.FS) http.Handler {
 	mux := http.NewServeMux()
 	handle := func(pattern, access string, fn endpoint) {
@@ -123,6 +151,9 @@ func (h *Hub) Handler(web fs.FS) http.Handler {
 				a, err = h.worker(r)
 			} else {
 				a, err = h.actor(r)
+			}
+			if err == nil {
+				a, err = scope(a, r, access == "directory")
 			}
 			if err != nil {
 				reject(w, err)
@@ -168,6 +199,11 @@ func (h *Hub) Handler(web fs.FS) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(b)
 	})
+	handle("GET /v1/projects", "directory", func(c *call) (any, error) {
+		return model.Projects{APIVersion: model.Version, Default: c.actor.Project, Projects: append([]string{c.actor.Project}, c.actor.Projects...)}, nil
+	})
+	handle("POST /v1/projects/{project}/preview", "write", func(c *call) (any, error) { return c.project(false) })
+	handle("PUT /v1/projects/{project}", "write", func(c *call) (any, error) { return c.project(true) })
 	handle("GET /v1/status", "read", (*call).status)
 	handle("GET /v1/capabilities", "read", (*call).capabilities)
 	handle("GET /v1/policies", "read", func(c *call) (any, error) { return store.List[model.Plan](c.tx, "plans", c.key("")), nil })

@@ -61,6 +61,36 @@ func (c *call) policy(apply bool) (any, error) {
 	if p.Project != c.actor.Project || apply && (c.req.PathValue("project") != p.Project || c.req.PathValue("name") != p.Name) {
 		return nil, denied
 	}
+	change, err := c.prepare(p, store.List[model.Plan](c.tx, "plans", c.key("")), c.inventories())
+	if err != nil {
+		return nil, err
+	}
+	if !apply {
+		return change, nil
+	}
+	if !change.Changed {
+		return change.Next, nil
+	}
+	rev, err := expectedRevision(c.req.Header.Get("If-Match"))
+	if err != nil {
+		return nil, err
+	}
+	if rev != change.ExpectedRevision {
+		return nil, conflict("STALE_REVISION")
+	}
+	c.savePolicy(change.Next)
+	return change.Next, nil
+}
+
+func (c *call) savePolicy(plan model.Plan) {
+	c.tx.Put("plans", c.key(plan.Name), plan)
+	c.audit("policy.apply", plan.Name, "accepted")
+}
+
+func (c *call) prepare(p model.Policy, plans []model.Plan, inventory []model.Inventory) (*model.PolicyPreview, error) {
+	if p.Project != c.actor.Project {
+		return nil, denied
+	}
 	if !model.Name(p.Name) {
 		return nil, bad("INVALID_NAME")
 	}
@@ -68,7 +98,7 @@ func (c *call) policy(apply bool) (any, error) {
 	exists := c.tx.Get("plans", c.key(p.Name), &prev)
 	var host string
 	var choice model.Grant
-	for _, inv := range c.inventories() {
+	for _, inv := range inventory {
 		for _, g := range inv.Grants {
 			if g.SourceRef == p.SourceRef && g.RepositoryRef == p.RepositoryRef && !g.RestoreOnly {
 				if host != "" {
@@ -91,7 +121,7 @@ func (c *call) policy(apply bool) (any, error) {
 	if exists && c.actor.Role != "owner" && (model.Period(p.Interval) > model.Period(prev.Interval) || model.Period(p.MaxRecoveryPointAge) > model.Period(prev.MaxRecoveryPointAge) || prev.RestoreTest != nil && (p.RestoreTest == nil || model.Period(p.RestoreTest.Interval) > model.Period(prev.RestoreTest.Interval))) {
 		return nil, denied
 	}
-	for _, other := range store.List[model.Plan](c.tx, "plans", c.key("")) {
+	for _, other := range plans {
 		if other.Name != p.Name && other.SourceRef == p.SourceRef && other.RepositoryRef == p.RepositoryRef {
 			return nil, conflict("DUPLICATE_SOURCE")
 		}
@@ -109,26 +139,11 @@ func (c *call) policy(apply bool) (any, error) {
 			plan.CreatedAt = c.now
 		}
 	}
-	if !apply {
-		var old *model.Plan
-		if exists {
-			old = &prev
-		}
-		return map[string]any{"changed": changed, "previous": old, "next": plan, "expectedRevision": prev.Revision}, nil
+	var old *model.Plan
+	if exists {
+		old = &prev
 	}
-	if !changed {
-		return prev, nil
-	}
-	rev, err := expectedRevision(c.req.Header.Get("If-Match"))
-	if err != nil {
-		return nil, err
-	}
-	if rev != prev.Revision {
-		return nil, conflict("STALE_REVISION")
-	}
-	c.tx.Put("plans", c.key(p.Name), plan)
-	c.audit("policy.apply", p.Name, "accepted")
-	return plan, nil
+	return &model.PolicyPreview{Changed: changed, Previous: old, Next: plan, ExpectedRevision: prev.Revision}, nil
 }
 
 func (c *call) recent(bucket, policy, before string, limit int) []model.Run {

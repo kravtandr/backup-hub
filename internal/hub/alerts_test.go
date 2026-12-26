@@ -16,12 +16,46 @@ import (
 
 type sender struct {
 	payloads []string
+	chats    []string
 	fail     error
 }
 
 func (s *sender) Send(_ context.Context, token, chatID, msg string) error {
 	s.payloads = append(s.payloads, msg)
+	s.chats = append(s.chats, chatID)
 	return s.fail
+}
+
+func TestProjectTelegramSeparation(t *testing.T) {
+	h, now, restart := alertsHarness(t)
+	second := h.Config.Telegram[0]
+	second.Project, second.ChatID = "studio", "-20"
+	h.Config.Telegram = append(h.Config.Telegram, second)
+	if err := h.DB.Within(func(tx *store.Tx) error {
+		for _, project := range []string{"shop", "studio"} {
+			c := call{tx: tx, actor: config.Actor{Project: project}, h: h, now: *now}
+			c.incident("backup", "nightly", "STORAGE_FULL", "", true)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	s := &sender{}
+	for range 3 {
+		if err := h.Deliver(t.Context(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(s.chats) != 2 || s.chats[0] == s.chats[1] {
+		t.Fatal("wrong number of distinct destinations")
+	}
+	for i, chat := range s.chats {
+		project := map[string]string{"-10": "shop", "-20": "studio"}[chat]
+		if project == "" || !strings.Contains(s.payloads[i], project+" / nightly") {
+			t.Fatal("wrong Telegram project")
+		}
+	}
 }
 func alertsHarness(t *testing.T) (*Hub, *time.Time, func()) {
 	t.Helper()
@@ -108,7 +142,7 @@ func TestLastRecoveryPointAgeNotHeartbeat(t *testing.T) {
 	write := func(fresh bool) {
 		if err := h.DB.Within(func(tx *store.Tx) error {
 			tx.Put("inventory", "shop/worker", model.Inventory{WorkerID: "worker", Project: "shop", LastSeen: *clock})
-			tx.Put("plans", "shop/orders", model.Plan{Policy: model.Policy{Name: "orders", Project: "shop", MaxRecoveryPointAge: "PT1H"}, CreatedAt: at})
+			tx.Put("plans", "shop/orders", model.Plan{Policy: model.Policy{Project: "shop", BackupSpec: model.BackupSpec{Name: "orders", MaxRecoveryPointAge: "PT1H"}}, CreatedAt: at})
 			if fresh {
 				now := *clock
 				tx.Put("success", "shop/orders/backup", model.Run{State: "succeeded", Kind: "backup", SnapshotID: strings.Repeat("f", 64), DataAt: &now, Files: 1})

@@ -29,7 +29,7 @@ func transaction(t *testing.T, db *store.DB, fn func(*store.Tx)) {
 
 func running() model.Run {
 	now := time.Now().UTC()
-	r := model.NewRun(model.Plan{Policy: model.Policy{Name: "docs", Project: "team"}, WorkerID: "west", Revision: 1}, "backup", "manual", now)
+	r := model.NewRun(model.Plan{Policy: model.Policy{Project: "team", BackupSpec: model.BackupSpec{Name: "docs"}}, WorkerID: "west", Revision: 1}, "backup", "manual", now)
 	r.State, r.StartedAt = "running", &now
 	return r
 }
