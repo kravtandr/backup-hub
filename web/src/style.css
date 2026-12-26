@@ -1252,6 +1252,10 @@ input[type='radio']:focus {
   .layout {
     --gutter: 26px;
   }
+  /* Hide the fixed sidebar as soon as its space is reclaimed, before matchMedia fires. */
+  aside {
+    display: none;
+  }
   .workspace {
     margin-left: 0;
   }
