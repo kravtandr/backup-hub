@@ -1,5 +1,5 @@
 // Package fixture builds isolated, real restic test repositories. It is used
-// only by the test binaries and the explicitly requested local demo.
+// only by tests and explicitly requested local or container examples.
 package fixture
 
 import (

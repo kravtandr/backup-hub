@@ -35,6 +35,7 @@ const usage = `backup-hub — encrypted backups and isolated restores
 
   demo [--port 8787]                         disposable loopback-only demo
   init --dir DIR [--host HOST] [--port 8443] [--project ID] [--worker ID]
+  init-containers --dir DIR [--port 8443] [--project ID] [--worker ID]  new private Compose/k3s example
   project-init --authority DIR --dir NEW_DIR --url HTTPS_URL --project ID --worker ID --agent ID [--owner ID]
   enroll --authority DIR --dir NEW_DIR --url HTTPS_URL --project ID --worker ID
   export-state --config hub.json --dir NEW_DIR    local snapshot of Hub metadata
@@ -117,6 +118,19 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return json.NewEncoder(out).Encode(map[string]string{
 			"project": *project, "registration": *project + ".json", "worker": "worker/worker.json", "agent": "agent/client.json",
 		})
+	}
+	if args[0] == "init-containers" {
+		dir := fs.String("dir", "", "new private directory")
+		port := fs.Int("port", 8443, "operator's loopback port")
+		project := fs.String("project", "studio", "project ID")
+		workerID := fs.String("worker", "worker-one", "worker ID")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *dir == "" || fs.NArg() != 0 {
+			return errors.New(usage)
+		}
+		return initContainers(ctx, *dir, *port, *project, *workerID)
 	}
 	if args[0] == "init" || args[0] == "enroll" {
 		dir := fs.String("dir", "", "new directory to create")

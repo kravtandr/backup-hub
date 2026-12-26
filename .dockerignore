@@ -1,0 +1,20 @@
+# Only build inputs. No checkout metadata, generated credentials, databases or host binaries.
+**
+!go.mod
+!go.sum
+!cmd/backup-hub/*.go
+!internal/*/*.go
+!internal/hub/openapi.json
+!web/embed.go
+!web/package.json
+!web/package-lock.json
+!web/tsconfig.json
+!web/index.html
+!web/vite.config.ts
+!web/src/*.ts
+!web/src/*.tsx
+!web/src/*.css
+!web/public/squirrel.png
+!scripts/tools.sh
+!deploy/entrypoint.sh
+**/*_test.go

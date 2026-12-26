@@ -126,7 +126,7 @@ func newCA(dir string) (authority, error) {
 	}
 	return authority{ca, priv}, writeKey(dir, priv)
 }
-func (a authority) issue(dir, id, host string) (string, error) {
+func (a authority) issue(dir, id string, hosts ...string) (string, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return "", err
@@ -137,12 +137,12 @@ func (a authority) issue(dir, id, host string) (string, error) {
 		return "", err
 	}
 	cert := &x509.Certificate{SerialNumber: sn, Subject: pkix.Name{CommonName: id}, NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(1, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
-	if host != "" {
+	for _, host := range hosts {
 		cert.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
 		if ip := net.ParseIP(host); ip != nil {
-			cert.IPAddresses = []net.IP{ip}
+			cert.IPAddresses = append(cert.IPAddresses, ip)
 		} else {
-			cert.DNSNames = []string{host}
+			cert.DNSNames = append(cert.DNSNames, host)
 		}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, a.cert, key.Public(), a.key)
@@ -210,7 +210,7 @@ func (ca authority) register(out, project, worker, endpoint string) (Registratio
 	if err := writeNew(filepath.Join(out, ".gitignore"), []byte("*\n")); err != nil {
 		return Registration{}, err
 	}
-	fp, err := ca.issue(out, worker, "")
+	fp, err := ca.issue(out, worker)
 	if err != nil {
 		return Registration{}, err
 	}
@@ -219,6 +219,15 @@ func (ca authority) register(out, project, worker, endpoint string) (Registratio
 }
 
 func Init(root, host string, port int, project, worker string) error {
+	return initFiles(root, host, port, project, worker, false)
+}
+
+// InitService keeps the operator on loopback. Only the worker uses service DNS.
+func InitService(root string, localPort int, project, worker string) error {
+	return initFiles(root, "127.0.0.1", localPort, project, worker, true)
+}
+
+func initFiles(root, host string, port int, project, worker string, service bool) error {
 	if host == "" || !model.Name(project) || !model.Name(worker) || worker == "owner" || worker == "agent" || port < 1 || port > 65535 {
 		return errors.New("invalid bootstrap parameters")
 	}
@@ -242,14 +251,23 @@ func Init(root, host string, port int, project, worker string) error {
 	if err != nil {
 		return err
 	}
-	if _, err = ca.issue(dir("hub"), "hub", host); err != nil {
+	hosts := []string{host}
+	workerURL := endpoint
+	h := Hub{Listen: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), DB: "hub.db", ProjectsDir: "projects", TLS: tlsPaths(), OfflineAfterSeconds: 120, Telegram: []Telegram{}}
+	if service {
+		hosts = append(hosts, "backup-hub")
+		workerURL = "https://backup-hub:8443"
+		h.Listen = "0.0.0.0:8443"
+		h.DB = "/state/hub.db"
+	}
+	if _, err = ca.issue(dir("hub"), "hub", hosts...); err != nil {
 		return err
 	}
-	reg, err := ca.register(dir("worker"), project, worker, endpoint)
+	reg, err := ca.register(dir("worker"), project, worker, workerURL)
 	if err != nil {
 		return err
 	}
-	h := Hub{Listen: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), DB: "hub.db", ProjectsDir: "projects", TLS: tlsPaths(), Workers: []Registration{reg}, OfflineAfterSeconds: 120, Telegram: []Telegram{}}
+	h.Workers = []Registration{reg}
 	for _, role := range []string{"owner", "agent"} {
 		hash, err := issueClient(dir(role), endpoint, ca)
 		if err != nil {
