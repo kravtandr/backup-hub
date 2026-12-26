@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   api,
+  projectFiles,
   choices,
   period,
   freshness,
@@ -12,6 +13,38 @@ import {
   taskStatus,
   elapsed,
 } from '../src/data.ts'
+import { readFileSync } from 'node:fs'
+
+test('agent declaration round trip excludes execution details and only contains the selected project', () => {
+  const example = JSON.parse(readFileSync(new URL('../../examples/backup-hub.json', import.meta.url), 'utf8'))
+  const [job] = example.policies
+  const p = {
+    ...job,
+    project: example.project,
+    workerId: 'internal',
+    repositoryId: 'hidden',
+    revision: 5,
+    ackRevision: 3,
+    unknownField: 'hidden',
+    restoreTest: { ...job.restoreTest, secret: 'not-exported' },
+  }
+  const files = projectFiles({ project: example.project, policies: [p] })
+  assert.equal(files.length, 1)
+  assert.deepEqual(JSON.parse(files[0]), example)
+  assert.deepEqual(projectFiles({ project: 'studio', policies: [] }), [])
+  assert.throws(() => projectFiles({ project: 'shop', policies: [p] }), { code: 'PROJECT_MISMATCH' })
+  const policies = Array.from({ length: 129 }, (_, i) => ({
+    ...p,
+    name: 'task-' + i,
+    sourceRef: 'source-' + i,
+  }))
+  const chunks = projectFiles({ project: 'studio', policies }).map((v) => JSON.parse(v))
+  assert.deepEqual(
+    chunks.map((f) => f.policies.length),
+    [128, 1],
+  )
+  assert.equal(chunks[1].policies[0].name, 'task-128')
+})
 
 test('each client selects its own project and rejects a stale status response', async (t) => {
   const seen = []

@@ -70,6 +70,31 @@ export type Incident = {
   count: number
 }
 export type Projects = { defaultProject: string; projects: string[] }
+
+// Export only desired state, never returned operational metadata. One file
+// stays within the same limit as one atomic project preview.
+export function projectFiles({ project, policies }: Pick<Overview, 'project' | 'policies'>) {
+  const files: string[] = []
+  for (let start = 0; start < policies.length; start += 128) {
+    const jobs = policies.slice(start, start + 128).map((p) => {
+      if (p.project !== project) throw new RequestError('PROJECT_MISMATCH')
+      return {
+        name: p.name,
+        sourceRef: p.sourceRef,
+        repositoryRef: p.repositoryRef,
+        interval: p.interval,
+        maxRecoveryPointAge: p.maxRecoveryPointAge,
+        retentionRef: p.retentionRef,
+        restoreTest: p.restoreTest && {
+          targetRef: p.restoreTest.targetRef,
+          interval: p.restoreTest.interval,
+        },
+      }
+    })
+    files.push(JSON.stringify({ apiVersion: 'backup-hub/v1', project, policies: jobs }, null, 2) + '\n')
+  }
+  return files
+}
 export type Overview = {
   now: string
   project: string
@@ -287,7 +312,11 @@ export function api(token: string, onDemo: () => void, project: string): API {
       throw new RequestError('NETWORK')
     })
     if (!res.ok) throw new RequestError(value.code || 'NETWORK')
-    if (path === 'status' && value?.project !== project) throw new RequestError('PROJECT_MISMATCH')
+    if (
+      path === 'status' &&
+      (value?.project !== project || value.policies?.some((p: Plan) => p.project !== project))
+    )
+      throw new RequestError('PROJECT_MISMATCH')
     return value as T
   }
 }

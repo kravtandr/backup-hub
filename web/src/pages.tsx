@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Agent } from './agent'
 import { Icon, Woodland } from './art'
 import type { SymbolName } from './art'
 import {
@@ -25,6 +26,7 @@ export const pages = {
   tasks: 'Задачи',
   snapshots: 'Снимки',
   history: 'Запуски',
+  agent: 'Для агента',
   workers: 'Воркеры',
   pulse: 'Инциденты',
   alerts: 'Уведомления',
@@ -177,10 +179,12 @@ function Tasks({ data, open, short, search }: Section) {
                   </span>
                   <span>
                     <b>{plan.name}</b>
-                    <small className={condition ? 'condition' : ''}>
+                    <small className={condition ? 'condition' : 'binding'}>
                       {condition || (
                         <>
-                          {plan.sourceRef} <span aria-hidden="true">→</span> {plan.repositoryRef}
+                          <span title={plan.sourceRef}>{plan.sourceRef}</span>
+                          <span aria-hidden="true">→</span>
+                          <span title={plan.repositoryRef}>{plan.repositoryRef}</span>
                         </>
                       )}
                     </small>
@@ -377,6 +381,7 @@ export function Content({ data, open, page, list, audit }: PageProps) {
   const search = query.trim().toLowerCase()
   const props = { data, open, search }
   const n = data.notifications
+  if (page === 'agent') return <Agent data={data} />
   if (page === 'overview')
     return (
       <>

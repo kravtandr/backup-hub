@@ -304,6 +304,7 @@ function App() {
         {link('snapshots')}
         {link('history')}
         <div className="group">Система</div>
+        {link('agent')}
         {link('workers')}
         {link('pulse')}
         {link('alerts')}

@@ -91,6 +91,8 @@ With multi-project credentials, select the project on each call using `--project
 
 ## Connect an agent
 
+In the web console, open **Для агента** for a project-specific handoff and download the existing declaration as `backup-hub.json`. A project with no jobs starts with the handoff. The console never sends a message to an agent on your behalf.
+
 Launch the local MCP server over stdio from a trusted client. Use the absolute path to `.build/backup-hub` as the executable. Pass `mcp`, `--config` and the absolute path to `agent/client.json` as arguments. For routine operations the agent only needs the `agent` directory.
 
 ```sh

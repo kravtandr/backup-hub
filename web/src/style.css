@@ -510,7 +510,12 @@ nav .count {
 .blockTitle {
   padding: 19px 24px;
 }
+.blockTitle h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .blockTitle a,
+.agentInstructions a,
 .quietState a {
   display: inline-flex;
   align-items: center;
@@ -518,6 +523,110 @@ nav .count {
   gap: 7px;
   font-size: 13px;
   font-weight: 570;
+}
+.agentLayout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.03fr);
+  gap: 22px;
+  align-items: start;
+}
+.agentLayout > div {
+  display: grid;
+  gap: 22px;
+}
+.agentTask,
+.agentInstructions {
+  padding: 24px 26px;
+  overflow-wrap: anywhere;
+}
+.agentLayout h2 svg {
+  color: var(--action);
+}
+.agentTask {
+  background: linear-gradient(127deg, #fffdf9 5%, var(--sand));
+  border-color: #f0ddc9;
+}
+.agentTask p {
+  line-height: 1.65;
+  margin: 16px 0 20px;
+  color: var(--text);
+  user-select: all;
+}
+.agentTask [role='status']:not(:empty) {
+  font-size: 13px;
+  color: var(--grey);
+}
+.agentInstructions ol {
+  list-style: none;
+  padding: 0;
+  margin: 20px 0;
+  counter-reset: setup;
+}
+.agentInstructions li {
+  position: relative;
+  counter-increment: setup;
+  padding-left: 38px;
+}
+.agentInstructions li::before {
+  position: absolute;
+  top: -2px;
+  left: 0;
+  content: counter(setup);
+  background: var(--plum-light);
+  color: var(--plum);
+  border-radius: 50%;
+  width: 25px;
+  height: 25px;
+  display: grid;
+  place-items: center;
+  font-weight: 640;
+  font-size: 12px;
+}
+.agentInstructions li p,
+.manifest p {
+  color: var(--grey);
+  font-size: 13.5px;
+  line-height: 1.55;
+  margin: 5px 0 18px;
+}
+.agentInstructions code {
+  color: var(--plum);
+}
+.manifest .blockTitle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.manifest label {
+  margin: 0 24px 18px;
+}
+.manifest pre {
+  background: #321429;
+  color: #fff4e9;
+  padding: 22px 24px;
+  max-height: min(68dvh, 660px);
+  overflow: auto;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scrollbar-color: #90627e #321429;
+}
+.manifest pre:focus-visible {
+  outline-offset: -4px;
+  outline-color: #ffc27b;
+}
+.manifest pre code {
+  line-height: 1.66;
+}
+.manifest pre strong {
+  font-weight: 480;
+  color: #ffb482;
+}
+.manifest p {
+  margin: 17px 24px;
+  overflow-wrap: anywhere;
 }
 .count {
   border-radius: 8px;
@@ -585,7 +694,16 @@ nav .count {
 .mainCell > span:last-child {
   min-width: 0;
 }
-.mainCell small span {
+.binding {
+  display: flex;
+  gap: 4px;
+}
+.binding span[title] {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.binding [aria-hidden] {
   color: #9c878f;
 }
 .rowActions {
@@ -1161,6 +1279,9 @@ input[type='radio']:focus {
   }
 }
 @media (max-width: 850px) {
+  .agentLayout {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .summaryText {
     padding-inline: 20px;
   }
@@ -1238,6 +1359,27 @@ input[type='radio']:focus {
   }
 }
 @media (max-width: 665px) {
+  .agentLayout,
+  .agentLayout > div {
+    gap: 16px;
+  }
+  .agentTask,
+  .agentInstructions {
+    padding: 19px;
+  }
+  .manifest pre {
+    padding: 18px 14px;
+  }
+  .manifest pre code {
+    font-size: 12px;
+  }
+  .manifest p {
+    margin: 15px 17px;
+  }
+  .manifest .blockTitle a,
+  .agentInstructions a {
+    min-height: 40px;
+  }
   .layout {
     --gutter: 14px;
   }
@@ -1689,13 +1831,13 @@ dialog[open]::backdrop {
     }
   }
   @media (hover: hover) and (pointer: fine) {
-    .blockTitle a svg,
+    .blockTitle a:not([download]) svg,
     .summaryLink svg,
     .quietState a svg,
     .run > svg {
       transition: transform 160ms var(--ease-out);
     }
-    .blockTitle a:hover svg,
+    .blockTitle a:not([download]):hover svg,
     .summaryLink:hover svg,
     .quietState a:hover svg,
     .run:hover > svg {
