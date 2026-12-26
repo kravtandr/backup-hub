@@ -422,6 +422,16 @@
           },
           "monitorFailed": {
             "type": "boolean"
+          },
+          "testedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Last successful isolated test for this exact project, policy, repository and snapshot."
+          },
+          "recoveryPointAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Conservative point for age calculations when the worker clock was ahead. dataAt is the original value."
           }
         },
         "required": [
@@ -530,13 +540,19 @@
           },
           "expectedRevision": {
             "type": "integer"
+          },
+          "previewToken": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "Use as the quoted If-Match for this exact policy, including on creation."
           }
         },
         "required": [
           "changed",
           "previous",
           "next",
-          "expectedRevision"
+          "expectedRevision",
+          "previewToken"
         ],
         "additionalProperties": false
       },
@@ -613,7 +629,8 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Incident"
-            }
+            },
+            "description": "Open incidents only. Use GET /v1/incidents for history."
           },
           "runs": {
             "type": "array",
@@ -738,13 +755,21 @@
           },
           "detail": {
             "type": "string"
+          },
+          "project": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+          },
+          "revision": {
+            "type": "integer"
           }
         },
         "required": [
           "at",
           "actor",
           "subject",
-          "action"
+          "action",
+          "project"
         ],
         "additionalProperties": false
       },
@@ -946,6 +971,17 @@
           "expectedRevision",
           "changes"
         ],
+        "additionalProperties": false
+      },
+      "RestoreDecision": {
+        "type": "object",
+        "properties": {
+          "reviewedRunId": {
+            "type": "string",
+            "pattern": "^run-[0-9a-f]{32}$",
+            "description": "Owner only, after manual reconciliation of the previous uncertain execution. Never an automatic retry."
+          }
+        },
         "additionalProperties": false
       }
     },
@@ -1263,11 +1299,12 @@
           {
             "name": "If-Match",
             "in": "header",
-            "required": false,
+            "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^\"[a-f0-9]{64}\"$"
             },
-            "description": "Current revision in quotes. Omit for creation only."
+            "description": "Quoted previewToken, including for creation."
           },
           {
             "name": "project",
@@ -1654,13 +1691,23 @@
               }
             }
           }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreDecision"
+              }
+            }
+          }
         }
       }
     },
     "/v1/incidents": {
       "get": {
         "operationId": "listIncidents",
-        "summary": "All current and resolved incidents",
+        "summary": "Current and resolved incidents, newest opening first, up to 500 per page",
         "responses": {
           "200": {
             "description": "Success",
@@ -1670,7 +1717,8 @@
                   "type": "array",
                   "items": {
                     "$ref": "#/components/schemas/Incident"
-                  }
+                  },
+                  "maxItems": 500
                 }
               }
             }
@@ -1689,6 +1737,15 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/Project"
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+            },
+            "description": "Last incident ID on the preceding page."
           }
         ]
       }

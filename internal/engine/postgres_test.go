@@ -59,7 +59,11 @@ func TestPostgresRoundTrip(t *testing.T) {
 		}
 		return result
 	}
-	sql(primary, "postgres", "create table orders(id int primary key, note text);insert into orders values (1,'before'),(2,'unchanged');")
+	sql(primary, "postgres", `create table orders(id int primary key, note text);
+ insert into orders values (1,'before'),(2,'unchanged');
+ create view order_view as select * from orders;
+ create sequence order_sequence; create schema other; create table other.wrong_schema(id int);
+ create table "Order-Parts"(id int) partition by range (id);`)
 	c, err := fixture.Seed(ctx, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -105,11 +109,19 @@ func TestPostgresRoundTrip(t *testing.T) {
 	if got := sql(standby, targetDB, "select count(*) from orders"); got != "2" {
 		t.Fatal("existing database changed")
 	}
-	standby.RequiredTable = "not_present"
-	test.ID = model.ID("run")
-	if r := e.Execute(ctx, test); r.Code != "RESTORE_CHECK_FAILED" {
-		t.Fatal("false positive", r)
+	for _, name := range []string{"not_present", "order_view", "orders_pkey", "order_sequence", "wrong_schema", "order-parts", "Order-Parts"} {
+		standby.RequiredTable = name
+		test.ID = model.ID("run")
+		result := e.Execute(ctx, test)
+		if name == "Order-Parts" {
+			if result.State != "succeeded" {
+				t.Fatal("partitioned table", result)
+			}
+		} else if result.Code != "RESTORE_CHECK_FAILED" {
+			t.Fatal("false positive", name, result)
+		}
 	}
+	standby.RequiredTable = "orders"
 	primary.Database = "missing_db"
 	if r := e.Execute(ctx, job("backup")); r.Code != "EXPORT_FAILED" || r.Full() {
 		t.Fatal("incomplete export accepted", r)

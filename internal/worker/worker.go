@@ -61,6 +61,12 @@ func (w *Worker) validCommand(tx *store.Tx, r model.Run) bool {
 		var p model.Plan
 		return tx.Get("plans", r.Policy, &p) && w.permitted(p) && r.Matches(p) && r.Revision == p.Revision && r.TargetRef == "" && r.SnapshotID == ""
 	case "test", "restore":
+		// A restore-only standby need not host the source schedule. If a
+		// schedule exists locally, do not revive a superseded authorization.
+		var p model.Plan
+		if tx.Get("plans", r.Policy, &p) && (p.Revision != r.Revision || !r.Matches(p)) {
+			return false
+		}
 		target := w.Config.Destination(r.TargetRef)
 		return (r.Trigger == "schedule" && r.Kind == "test" || r.ExpiresAt != nil && r.ExpiresAt.After(w.now())) &&
 			model.Digest(r.SnapshotID) && slices.Contains(rule.TargetRefs, r.TargetRef) && target.Ref != "" &&
@@ -70,11 +76,12 @@ func (w *Worker) validCommand(tx *store.Tx, r model.Run) bool {
 }
 
 func (w *Worker) Sync(ctx context.Context) error {
-	request := model.SyncRequest{Inventory: w.Config.Inventory(), Acks: map[string]int{}}
+	request := model.SyncRequest{Inventory: w.Config.Inventory(), Acks: map[string]int{}, PlanDigests: map[string]string{}}
 	if err := w.DB.Within(func(tx *store.Tx) error {
 		for _, p := range store.List[model.Plan](tx, "plans", "") {
 			if w.permitted(p) {
 				request.Acks[p.Name] = p.Revision
+				request.PlanDigests[p.Name] = config.PlanDigest(p)
 			}
 		}
 		request.Reports = store.Page[model.Run](tx, "outbox", "", false, 100)
@@ -82,9 +89,13 @@ func (w *Worker) Sync(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
+	request.SentAt = w.now()
 	b, err := json.Marshal(request)
 	if err != nil {
 		return err
+	}
+	if len(b) > model.MaxRequestBytes {
+		return errors.New("sync request exceeds Hub limit")
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", w.Config.URL+"/v1/worker/sync", bytes.NewReader(b))
 	if err != nil {
@@ -112,9 +123,15 @@ func (w *Worker) apply(req model.SyncRequest, reply model.SyncResponse) error {
 		// replaced a running report by a terminal one during the network request.
 		for _, sent := range req.Reports {
 			var newest model.Run
-			if slices.Contains(reply.Accepted, sent.ReportID()) && tx.Get("outbox", sent.ID, &newest) && newest.ReportID() == sent.ReportID() {
-				tx.Delete("outbox", sent.ID)
+			if !tx.Get("outbox", sent.ID, &newest) || newest.ReportID() != sent.ReportID() {
+				continue
 			}
+			if slices.Contains(reply.Quarantined, sent.ReportID()) {
+				tx.Put("quarantine", sent.ReportID(), sent)
+			} else if !slices.Contains(reply.Accepted, sent.ReportID()) {
+				continue
+			}
+			tx.Delete("outbox", sent.ID)
 		}
 		// An empty response never silently cancels a local schedule.
 		for _, p := range reply.Plans {
@@ -123,9 +140,12 @@ func (w *Worker) apply(req model.SyncRequest, reply model.SyncResponse) error {
 			}
 			var cached model.Plan
 			if tx.Get("plans", p.Name, &cached) {
-				if cached.Revision >= p.Revision || cached.SourceRef != p.SourceRef || cached.RepositoryID != p.RepositoryID || cached.RepositoryRef != p.RepositoryRef {
+				if cached.Revision >= p.Revision || cached.SourceKind != p.SourceKind || cached.SourceRef != p.SourceRef || cached.RepositoryID != p.RepositoryID || cached.RepositoryRef != p.RepositoryRef {
 					continue
 				}
+			}
+			if p.RestoreTest != nil && (cached.RestoreTest == nil || *p.RestoreTest != *cached.RestoreTest) {
+				tx.Delete("tick", p.Name+"/test")
 			}
 			tx.Put("plans", p.Name, p)
 		}
@@ -186,8 +206,13 @@ func persist(tx *store.Tx, r model.Run) {
 	if r.Kind == "backup" && r.Final() {
 		recordBackup(tx, r)
 	}
-	if r.Kind == "test" && r.State == "succeeded" {
-		tx.Put("tick", r.Policy+"/test", *r.StartedAt)
+	if r.Kind == "test" && r.Trigger == "manual" && r.State == "succeeded" {
+		var plan model.Plan
+		var latest model.Run
+		if tx.Get("plans", r.Policy, &plan) && plan.RestoreTest != nil && plan.Revision == r.Revision && plan.RestoreTest.TargetRef == r.TargetRef &&
+			tx.Get("latest", r.Policy, &latest) && latest.Full() && latest.SnapshotID == r.SnapshotID && latest.Matches(plan) {
+			tx.Put("tick", r.Policy+"/test", *r.StartedAt)
+		}
 	}
 }
 
@@ -213,42 +238,68 @@ func nextDue(tx *store.Tx, name string, base time.Time, period time.Duration) ti
 	return base.Add(period)
 }
 
-func (w *Worker) scheduled(tx *store.Tx, now time.Time) model.Run {
-	var next model.Run
-	var earliest time.Time
+// Rotate between due backups, explicit commands and due drills. Even under
+// sustained overload each non-empty lane gets at least one of three slots.
+// Persist the cursor with the reservation so restarts cannot reset fairness.
+func (w *Worker) choose(tx *store.Tx, now time.Time) model.Run {
+	var lanes [3]model.Run
+	var backupDue, testDue time.Time
+	for _, v := range store.List[model.Run](tx, "inbox", "") {
+		if lanes[1].ID == "" || v.RequestedAt.Before(lanes[1].RequestedAt) {
+			lanes[1] = v
+		}
+	}
 	for _, p := range store.List[model.Plan](tx, "plans", "") {
 		if !w.permitted(p) {
 			continue
 		}
-		backupAt := nextDue(tx, p.Name+"/backup", p.CreatedAt, model.Period(p.Interval))
+		at := nextDue(tx, p.Name+"/backup", p.CreatedAt, model.Period(p.Interval))
 		var v retry
-		if tx.Get("retry", p.Name, &v) && v.After.Before(backupAt) {
-			backupAt = v.After
+		if tx.Get("retry", p.Name, &v) && v.After.Before(at) {
+			at = v.After
 		}
-		if !now.Before(backupAt) && (next.Kind != "backup" || backupAt.Before(earliest)) {
-			next = model.NewRun(p, "backup", "schedule", now)
-			earliest = backupAt
+		if !now.Before(at) && (backupDue.IsZero() || at.Before(backupDue)) {
+			lanes[0] = model.NewRun(p, "backup", "schedule", now)
+			backupDue = at
 		}
 		t := p.RestoreTest
-		if t == nil || next.Kind == "backup" {
+		if t == nil {
+			continue
+		}
+		at = nextDue(tx, p.Name+"/test", time.Time{}, model.Period(t.Interval))
+		if now.Before(at) || !testDue.IsZero() && !at.Before(testDue) {
 			continue
 		}
 		var latest model.Run
 		if !tx.Get("latest", p.Name, &latest) || !latest.Full() || !latest.Matches(p) {
 			continue
 		}
-		at := nextDue(tx, p.Name+"/test", time.Time{}, model.Period(t.Interval))
-		if !now.Before(at) && (next.ID == "" || at.Before(earliest)) {
-			next = model.NewRun(p, "test", "schedule", now)
-			next.SnapshotID = latest.SnapshotID
-			next.TargetRef = t.TargetRef
-			next.DataAt = latest.DataAt
-			next.Files = latest.Files
-			next.Bytes = latest.Bytes
-			earliest = at
-		}
+		test := model.NewRun(p, "test", "schedule", now)
+		test.SnapshotID, test.TargetRef, test.DataAt, test.Files, test.Bytes = latest.SnapshotID, t.TargetRef, latest.DataAt, latest.Files, latest.Bytes
+		lanes[2], testDue = test, at
 	}
-	return next
+	var next int
+	tx.Get("scheduler", "lane", &next)
+	for offset := range lanes {
+		lane := (next + offset) % len(lanes)
+		work := lanes[lane]
+		if work.ID == "" {
+			continue
+		}
+		if lane == 0 && lanes[1].Kind == "backup" && lanes[1].Policy == work.Policy {
+			work = lanes[1]
+		}
+		if work.Trigger == "manual" {
+			tx.Delete("inbox", work.ID)
+		}
+		// Only a contested slot consumes a turn. In particular an idle
+		// period with only manual backups should not skip the next command.
+		if lanes[(lane+1)%len(lanes)].ID != "" || lanes[(lane+2)%len(lanes)].ID != "" {
+			tx.Put("scheduler", "lane", (lane+1)%len(lanes))
+		}
+		return work
+	}
+	return model.Run{}
 }
 
 // Step reserves at most one operation. A missed series is coalesced into one
@@ -261,15 +312,7 @@ func (w *Worker) Step(ctx context.Context) (bool, error) {
 		if tx.Get("active", "run", &active) {
 			return errors.New("worker already running or needs recovery")
 		}
-		items := store.List[model.Run](tx, "inbox", "")
-		slices.SortFunc(items, func(a, b model.Run) int { return a.RequestedAt.Compare(b.RequestedAt) })
-		work = w.scheduled(tx, now)
-		// Optional manual work cannot starve a due backup. A manual backup
-		// of that same policy can cover its scheduled slot if successful.
-		if len(items) > 0 && (work.Kind != "backup" || (items[0].Kind == "backup" && items[0].Policy == work.Policy)) {
-			work = items[0]
-			tx.Delete("inbox", work.ID)
-		}
+		work = w.choose(tx, now)
 		if work.ID == "" {
 			return nil
 		}

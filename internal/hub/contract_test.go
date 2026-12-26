@@ -99,7 +99,7 @@ func TestPublicContract(t *testing.T) {
 	}
 	for name, value := range map[string]any{
 		"Projects": model.Projects{}, "ProjectManifest": model.ProjectManifest{}, "BackupSpec": model.BackupSpec{},
-		"ProjectPreview": model.ProjectPreview{}, "Preview": model.PolicyPreview{},
+		"ProjectPreview": model.ProjectPreview{}, "Preview": model.PolicyPreview{}, "RestoreDecision": model.RestoreDecision{},
 		"Policy": model.Policy{}, "Plan": model.Plan{}, "Target": model.Target{}, "Grant": model.Grant{},
 		"Inventory": model.Inventory{}, "Run": model.Run{}, "RestorePreview": model.RestorePreview{}, "Incident": model.Incident{},
 		"IncidentDetail": model.IncidentDetail{}, "Audit": model.Audit{}, "Error": model.APIError{},

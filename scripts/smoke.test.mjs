@@ -50,6 +50,7 @@ test('demo connects two isolated projects with the same task name', { timeout: 9
     const { backup, test: drill } = data.latest.documents
     assert.equal(backup.snapshotId, drill.snapshotId)
     assert.equal(drill.state, 'succeeded')
+    assert.equal(backup.testedAt, drill.finishedAt)
     points.push(backup)
   }
   for (const field of ['snapshotId', 'repositoryId', 'workerId', 'bytes']) {
@@ -143,6 +144,8 @@ test('packaged Hub, console, agent, offline primary and real standby restore', a
   const file = 'examples/documents.json'
   const preview = cli('policy-preview', file)
   assert.equal(preview.expectedRevision, 0)
+  assert.match(preview.previewToken, /^[a-f0-9]{64}$/)
+  assert.throws(() => cli('policy-apply', file, '0'))
   const manifest = 'examples/backup-hub.json'
   const diff = cli('project-preview', manifest)
   assert.equal(diff.project, 'studio')
@@ -152,7 +155,7 @@ test('packaged Hub, console, agent, offline primary and real standby restore', a
   const plan = applied.changes[0].next
   assert.equal(plan.revision, 1)
   assert.equal(cli('project-apply', manifest, diff.expectedRevision).changed, false)
-  assert.equal(cli('policy-apply', file, '0').revision, plan.revision)
+  assert.equal(cli('policy-apply', file, preview.previewToken).revision, plan.revision)
   await until(() => cli('policies')[0].ackRevision === plan.revision, 'policy receipt')
   const first = cli('backup', 'documents', 'first-documents')
   assert.equal(cli('backup', 'documents', 'first-documents').id, first.id)
@@ -164,6 +167,7 @@ test('packaged Hub, console, agent, offline primary and real standby restore', a
   assert.equal(latest.test.state, 'succeeded')
   assert.equal(latest.test.snapshotId, latest.backup.snapshotId)
   assert.equal(cli('snapshots', 'documents').length, 1)
+  assert.equal(cli('snapshots', 'documents')[0].testedAt, latest.test.finishedAt)
   await stop(source)
   assert.equal(source.exitCode, 0)
   renameSync(join(primary, 'repo.secret'), join(spare, 'repo.secret'))

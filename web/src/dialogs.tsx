@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Icon } from './art'
 import {
   age,
@@ -11,6 +11,8 @@ import {
   span,
   states,
   taskStatus,
+  utc,
+  refreshRun,
   timestamp,
 } from './data'
 import type { API, Operation, Overview, Policy, PolicyPreview, Preview, Run } from './data'
@@ -46,7 +48,7 @@ function Copy({ value }: { value: string }) {
   return (
     <button
       className="copy"
-      title={copied === 'copied' ? 'Скопировано' : 'Скопировать идентификатор'}
+      title={copied === 'copied' ? 'Скопировано' : 'Скопировать значение'}
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(value)
@@ -63,22 +65,48 @@ function Copy({ value }: { value: string }) {
         {copied === 'copied'
           ? 'Скопировано'
           : copied === 'select'
-            ? 'Скопируйте выделенный идентификатор'
-            : 'Скопировать идентификатор'}
+            ? 'Скопируйте выделенное значение'
+            : 'Скопировать значение'}
       </span>
     </button>
   )
 }
 
-function Info({ data, op, open }: ActionProps) {
-  if (op.kind === 'run') {
-    const run = data.runs.find((r) => r.id === op.run.id) ?? op.run
+function Info({ data, op, open, call }: ActionProps) {
+  const [detail, setDetail] = useState(op.kind === 'run' ? op.run : undefined)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (!detail || detail.project !== data.project) return
+    const controller = new AbortController()
+    let timer: number
+    async function poll(run: Run) {
+      try {
+        const next = await refreshRun(call, run, controller.signal)
+        if (controller.signal.aborted || next === run) return
+        setError('')
+        setDetail(next)
+        run = next
+      } catch (e) {
+        if (controller.signal.aborted) return
+        setError((e as Error).message)
+      }
+      timer = window.setTimeout(() => void poll(run), 5000)
+    }
+    void poll(detail)
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+    }
+  }, [call, data.project, op])
+  if (op.kind === 'run' && detail) {
+    const run = detail
     return (
       <>
         <div className="sheetTitle">
           <b>{run.policy}</b>
           <Badge run={run} />
         </div>
+        {error && <p className="message error" role="alert">{error} Статус запуска не обновлён.</p>}
         {run.code && <div className="message error">{descriptions[run.code] || run.code}</div>}
         <dl>
           <Field title="Операция">{kinds[run.kind]}</Field>
@@ -98,7 +126,7 @@ function Info({ data, op, open }: ActionProps) {
               <Copy value={run.snapshotId} />
             </Field>
           )}
-          {run.dataAt && <Field title="Состояние данных">{timestamp(run.dataAt)}</Field>}
+          {run.dataAt && <Field title="Состояние данных">{utc(run.dataAt)}</Field>}
           {run.files > 0 && (
             <Field title="Файлы и объём">
               {run.files} · {size(run.bytes)}
@@ -139,7 +167,7 @@ function Info({ data, op, open }: ActionProps) {
         <Field title="Профиль хранения">{p.retentionRef}</Field>
         <Field title="Лимит копии">{grant?.maxBytes ? size(grant.maxBytes) : 'Не задан'}</Field>
         <Field title="Внешний монитор">{grant?.monitored ? 'Подключён' : 'Нет'}</Field>
-        <Field title="Последняя копия">{timestamp(ok?.backup?.dataAt)}</Field>
+        <Field title="Последняя копия">{utc(ok?.backup?.dataAt)}</Field>
         <Field title="Проверка целостности">{timestamp(ok?.verify?.finishedAt)}</Field>
         <Field title="Пробное восстановление">{timestamp(ok?.test?.finishedAt)}</Field>
       </dl>
@@ -292,7 +320,7 @@ function PolicyForm({ op, data, call, open, notice, refresh, execute, busy, dial
     )
       throw new Error('Доступные ресурсы изменились. Перепроверьте задачу.')
     await call('policies/' + data.project + '/' + name, 'PUT', value, {
-      'If-Match': '"' + preview.expectedRevision + '"',
+      'If-Match': '"' + preview.previewToken + '"',
     })
     notice('Задача сохранена. Ожидаем подтверждение воркера.')
     open(null)
@@ -307,6 +335,8 @@ function PolicyForm({ op, data, call, open, notice, refresh, execute, busy, dial
         <dl>
           <Field title="Задача">{name}</Field>
           <Field title="Воркер">{preview.next.workerId}</Field>
+          <Field title="ID хранилища"><Copy value={preview.next.repositoryId} /></Field>
+          <Field title="Ревизия">{preview.next.revision}</Field>
           <Field title="Копирование">
             {g.sourceRef} → {g.repositoryRef}
           </Field>
@@ -450,8 +480,12 @@ function RestoreForm({ op, data, call, open, refresh, execute, busy, dialog }: F
         <Field title="Снимок">
           <Copy value={s.snapshotId!} />
         </Field>
-        <Field title="Данные на">{timestamp(s.dataAt)}</Field>
-        <Field title="Возраст снимка">{age(data.now, s.dataAt)}</Field>
+        <Field title="Данные на">
+          {utc(s.dataAt)}
+          {s.dataAt && <Copy value={s.dataAt} />}
+        </Field>
+        {s.recoveryPointAt && <Field title="С учётом расхождения часов">{utc(s.recoveryPointAt)}</Field>}
+        <Field title="Возраст снимка">{age(data.now, s.recoveryPointAt ?? s.dataAt)}</Field>
         <Field title="Размер">{size(s.bytes)}</Field>
         {preview && (
           <>
@@ -460,7 +494,10 @@ function RestoreForm({ op, data, call, open, refresh, execute, busy, dialog }: F
             <Field title="Режим">
               {preview.run.kind === 'test' ? 'Тест с очисткой' : 'Сохранить результат'}
             </Field>
-            <Field title="Действует до">{timestamp(preview.run.expiresAt)}</Field>
+            <Field title="Действует до">
+              {utc(preview.run.expiresAt)}
+              <Copy value={preview.run.expiresAt} />
+            </Field>
           </>
         )}
       </dl>

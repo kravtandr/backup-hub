@@ -15,9 +15,10 @@ import {
   states,
   tested,
   timestamp,
+  utc,
   workerOnline,
 } from './data'
-import type { Overview, Run } from './data'
+import type { Incident, Overview, Run } from './data'
 import { Badge, Empty } from './dialogs'
 import type { Open } from './dialogs'
 
@@ -33,8 +34,8 @@ export const pages = {
   audit: 'Аудит',
 }
 export type Page = keyof typeof pages
-export type Audit = { at: string; actor: string; action: string; subject: string; detail?: string }
-export type PageProps = { data: Overview; open: Open; page: Page; list?: Run[]; audit?: Audit[] }
+export type Audit = { project: string; revision?: number; at: string; actor: string; action: string; subject: string; detail?: string }
+export type PageProps = { data: Overview; open: Open; page: Page; list?: Run[]; audit?: Audit[]; incidents?: Incident[] }
 type Section = Pick<PageProps, 'data' | 'open'> & { short?: boolean; search: string }
 
 function BlockTitle({ title, href, count }: { title: string; href: Page; count?: number }) {
@@ -194,7 +195,7 @@ function Tasks({ data, open, short, search }: Section) {
                   <Icon name="clock" size={15} />
                   {span(period(plan.interval))}
                 </span>
-                <span className="point" title={timestamp(backup?.dataAt)}>
+                <span className="point" title={utc(backup?.dataAt)}>
                   {activeRun ? (
                     <span className="progress">
                       <Icon name="refresh" size={14} />
@@ -207,12 +208,12 @@ function Tasks({ data, open, short, search }: Section) {
                           'pip ' + (fresh === 'fresh' ? 'good' : fresh === 'stale' ? 'bad' : 'muted')
                         }
                       />
-                      {fresh === 'stale' ? 'Просрочена' : backup ? age(data.now, backup.dataAt) : 'Нет копий'}
+                      {fresh === 'stale' ? 'Просрочена' : backup ? age(data.now, backup.recoveryPointAt ?? backup.dataAt) : 'Нет копий'}
                     </span>
                   )}
                   {backup && (
                     <small>
-                      {fresh === 'stale' || activeRun ? age(data.now, backup.dataAt) : size(backup.bytes)}
+                      {fresh === 'stale' || activeRun ? age(data.now, backup.recoveryPointAt ?? backup.dataAt) : size(backup.bytes)}
                     </small>
                   )}
                 </span>
@@ -323,11 +324,7 @@ function Snapshots({ open, data, list, search }: Section & { list?: Run[] }) {
         <Empty>{!runs ? 'Загрузка…' : search ? 'Совпадений нет.' : 'Подтверждённых снимков пока нет.'}</Empty>
       ) : (
         runs.map((r) => {
-          const test = data.latest[r.policy]?.test
-          const checked =
-            test?.state === 'succeeded' &&
-            test.snapshotId === r.snapshotId &&
-            test.repositoryId === r.repositoryId
+          const checked = !!r.testedAt
           return (
             <div className="snapshot row" key={r.id}>
               <button className="mainCell" onClick={() => open({ kind: 'run', run: r })}>
@@ -342,12 +339,12 @@ function Snapshots({ open, data, list, search }: Section & { list?: Run[] }) {
                 </span>
               </button>
               <span>
-                <b>{timestamp(r.dataAt)}</b>
+                <b>{utc(r.dataAt)}</b>
                 <small>
                   {r.repositoryRef} · {size(r.bytes)}
                 </small>
               </span>
-              <span className={checked ? 'check checked' : 'check subtle'}>
+              <span className={checked ? 'check checked' : 'check subtle'} title={checked ? utc(r.testedAt) : undefined}>
                 <Icon name={checked ? 'shield' : 'clock'} size={17} />
                 {checked ? 'Проверено' : 'Без подтверждения'}
               </span>
@@ -376,7 +373,7 @@ const protection: Record<string, string> = {
   'append-only': 'Только добавление',
   versioned: 'Версионирование',
 }
-export function Content({ data, open, page, list, audit }: PageProps) {
+export function Content({ data, open, page, list, audit, incidents }: PageProps) {
   const [query, setQuery] = useState('')
   const search = query.trim().toLowerCase()
   const props = { data, open, search }
@@ -447,7 +444,8 @@ export function Content({ data, open, page, list, audit }: PageProps) {
   if (page === 'pulse')
     return (
       <section className="card">
-        {!data.incidents.length && (
+        {!incidents && <Empty>Загрузка…</Empty>}
+        {incidents?.length === 0 && (
           <div className="quietState">
             <span className="tile good">
               <Icon name="shield" size={26} />
@@ -459,7 +457,7 @@ export function Content({ data, open, page, list, audit }: PageProps) {
             </a>
           </div>
         )}
-        {data.incidents.map((i) => (
+        {incidents?.map((i) => (
           <div key={i.id} className="event row">
             <span>
               <b>{i.subject}</b>
@@ -562,9 +560,9 @@ export function Content({ data, open, page, list, audit }: PageProps) {
                 <div className="audit row" key={i}>
                   <span>
                     {timestamp(r.at)}
-                    <small>{r.actor}</small>
+                    <small>{r.actor} · {r.project}</small>
                   </span>
-                  <b>{r.action}</b>
+                  <b>{r.action}{r.revision && <small>Ревизия {r.revision}</small>}</b>
                   <span>
                     {r.subject}
                     <small>{r.detail}</small>

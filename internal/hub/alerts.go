@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/kravtandr/backup-hub/internal/config"
@@ -75,7 +76,7 @@ func (c *call) alertRun(r model.Run) {
 	if r.Kind != "restore" && (!p.SendSuccess || r.State != "succeeded") {
 		return
 	}
-	if r.FinishedAt != nil && c.now.Sub(*r.FinishedAt) > 30*time.Minute {
+	if r.Kind != "restore" && r.FinishedAt != nil && c.now.Sub(*r.FinishedAt) > 30*time.Minute {
 		return
 	}
 	text := fmt.Sprintf("Backup Hub · %s / %s\n%s · %s", r.Project, r.Policy, r.Kind, r.State)
@@ -99,7 +100,7 @@ func (c *call) incident(kind, subject, code, runID string, active bool) {
 		return
 	}
 	if active && open {
-		if runID != "" && runID != v.RunID {
+		if runID != "" && runID != v.RunID || code != "" && code != v.Code {
 			v.RunID = runID
 			v.Code = code
 			v.Count++
@@ -111,6 +112,7 @@ func (c *call) incident(kind, subject, code, runID string, active bool) {
 		id = model.ID("bh")
 		v = model.Incident{ID: id, Project: c.actor.Project, Kind: kind, Subject: subject, Code: code, RunID: runID, Opened: c.now, Count: 1}
 		c.tx.Put("open", key, id)
+		c.tx.Put("incident-time", incidentKey(v), id)
 	} else {
 		now := c.now
 		v.Closed = &now
@@ -121,11 +123,31 @@ func (c *call) incident(kind, subject, code, runID string, active bool) {
 		text = fmt.Sprintf("🟢 %s / %s · %s\nПроблема устранена за %s", v.Project, v.Subject, v.Kind, c.now.Sub(v.Opened).Round(time.Second))
 	}
 	var last model.Run
-	if kind != "worker" && c.tx.Get("success", c.key(subject+"/backup"), &last) && last.DataAt != nil {
+	if kind != "worker" && kind != "report" && c.tx.Get("success", c.key(subject+"/backup"), &last) && last.DataAt != nil {
 		text += fmt.Sprintf("\nПоследняя полная копия %s UTC", last.DataAt.UTC().Format("02.01 15:04"))
 	}
 	v.Delivery = c.enqueue(id, text+"\n"+id)
 	c.tx.Put("incidents", c.key(id), v)
+}
+
+// Count terminal failures once on ingestion, not once per retry of the
+// transport. A late report belongs to the next unsent project digest.
+type failures struct {
+	Count int
+	Codes []string
+}
+
+func (c *call) countFailure(r model.Run) {
+	if _, ok := c.h.profile(r.Project); !ok {
+		return
+	}
+	var f failures
+	c.tx.Get("digest-failures", r.Project, &f)
+	f.Count++
+	if r.Code != "" && len(f.Codes) < 8 && !slices.Contains(f.Codes, r.Code) {
+		f.Codes = append(f.Codes, r.Code)
+	}
+	c.tx.Put("digest-failures", r.Project, f)
 }
 
 // Inspect runs independently from request handling. No network call is made
@@ -147,18 +169,30 @@ func (h *Hub) Inspect() error {
 			}
 			c.incident("worker", reg.ID, "WORKER_OFFLINE", "", now.Sub(inv.LastSeen) > time.Duration(h.Config.OfflineAfterSeconds)*time.Second)
 		}
+		for _, r := range store.List[model.Run](tx, "commands", "") {
+			c.actor.Project = r.Project
+			c.actor.ID = "hub"
+			c.expire(&r)
+		}
 		for _, p := range store.List[model.Plan](tx, "plans", "") {
 			c.actor.Project = p.Project
-			var r model.Run
-			at := p.CreatedAt
-			if tx.Get("success", c.key(p.Name+"/backup"), &r) && r.Full() {
-				at = *r.DataAt
+			if p.WorkerID != "" && !c.registered(p.WorkerID) {
+				if p.AckRevision != 0 {
+					p.AckRevision = 0
+					tx.Put("plans", c.key(p.Name), p)
+				}
+				c.incident("binding", p.Name, "WORKER_REMOVED", "", true)
 			}
-			c.incident("stale", p.Name, "RECOVERY_POINT_TOO_OLD", "", now.Sub(at) > model.Period(p.MaxRecoveryPointAge))
+			var r model.Run
+			stale := now.Sub(p.CreatedAt) > model.Period(p.MaxRecoveryPointAge)
+			if tx.Get("success", c.key(p.Name+"/backup"), &r) && r.Full() {
+				stale = !r.Fresh(now, p)
+			}
+			c.incident("stale", p.Name, "RECOVERY_POINT_TOO_OLD", "", stale)
 			if t := p.RestoreTest; t != nil {
-				at = p.UpdatedAt
+				at := p.UpdatedAt
 				var test model.Run
-				if tx.Get("success", c.key(p.Name+"/test"), &test) && test.FinishedAt != nil {
+				if tx.Get("drill", c.key(p.Name), &test) && test.Revision == p.Revision && test.TargetRef == t.TargetRef && test.FinishedAt != nil {
 					at = *test.FinishedAt
 				}
 				c.incident("drill", p.Name, "TEST_OVERDUE", "", now.Sub(at) > model.Period(t.Interval)+model.Period(p.Interval))
@@ -187,7 +221,7 @@ func (h *Hub) Inspect() error {
 			var latest time.Time
 			for _, plan := range plans {
 				var b, t model.Run
-				if tx.Get("success", c.key(plan.Name+"/backup"), &b) && b.Full() && now.Sub(*b.DataAt) <= model.Period(plan.MaxRecoveryPointAge) {
+				if tx.Get("success", c.key(plan.Name+"/backup"), &b) && b.Fresh(now, plan) {
 					fresh++
 				}
 				if tx.Get("success", c.key(plan.Name+"/test"), &t) && t.FinishedAt != nil && t.FinishedAt.After(latest) {
@@ -195,7 +229,13 @@ func (h *Hub) Inspect() error {
 					lastTest = latest.In(zone).Format("02.01 15:04")
 				}
 			}
-			c.enqueue("", fmt.Sprintf("Backup Hub · %s · %s\nСвежие копии %d/%d · Открытых проблем %d\nПоследний тест восстановления %s", p.Project, day, fresh, len(plans), len(store.List[string](tx, "open", c.key(""))), lastTest))
+			text := fmt.Sprintf("Backup Hub · %s · %s\nСвежие копии %d/%d · Открытых проблем %d\nПоследний тест восстановления %s", p.Project, day, fresh, len(plans), len(store.List[string](tx, "open", c.key(""))), lastTest)
+			var f failures
+			if tx.Get("digest-failures", p.Project, &f) {
+				text += fmt.Sprintf("\nСбоев с прошлой сводки: %d · %s", f.Count, strings.Join(f.Codes, ", "))
+				tx.Delete("digest-failures", p.Project)
+			}
+			c.enqueue("", text)
 			tx.Put("digest", p.Project, day)
 		}
 		return nil

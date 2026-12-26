@@ -73,10 +73,15 @@ func importDB(ctx context.Context, dst config.Destination, r *model.Run, dir str
 	if _, err = pg(ctx, p, name, "pg_restore", "--no-owner", "--no-acl", "--exit-on-error", "--dbname="+name, path); err != nil {
 		return issue("IMPORT_FAILED")
 	}
-	query := "SELECT count(*) > 0 FROM pg_catalog.pg_class WHERE relkind IN ('r','p') AND relnamespace NOT IN ('pg_catalog'::regnamespace,'information_schema'::regnamespace)"
+	filter := `n.nspname NOT IN ('pg_catalog','information_schema')`
 	if p.RequiredTable != "" {
-		query = "SELECT to_regclass('public." + p.RequiredTable + "') IS NOT NULL"
+		// RequiredTable is a validated literal name, not an SQL identifier:
+		// preserve case and hyphens, and exclude views, indexes and sequences.
+		filter = `n.nspname = 'public' AND c.relname = '` + strings.ReplaceAll(p.RequiredTable, "'", "''") + `'`
 	}
+	query := `SELECT EXISTS (SELECT FROM pg_catalog.pg_class c
+   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   WHERE c.relkind IN ('r','p') AND ` + filter + `)`
 	result, err := pg(ctx, p, name, "psql", "-XAt", "--set=ON_ERROR_STOP=1", "--command="+query)
 	if err != nil || result != "t" {
 		return issue("RESTORE_CHECK_FAILED")

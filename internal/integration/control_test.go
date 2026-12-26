@@ -144,9 +144,18 @@ func (r *rig) refused(action string, a client.Args, code string) {
 		r.t.Fatalf("want %s, got %v", code, err)
 	}
 }
+func (r *rig) reviewed(p model.Policy) client.Args {
+	r.t.Helper()
+	var plan model.PolicyPreview
+	r.call("policy-preview", client.Args{Policy: p}, &plan)
+	if !model.Digest(plan.PreviewToken) {
+		r.t.Fatal("missing preview token")
+	}
+	return client.Args{Policy: p, PreviewToken: plan.PreviewToken}
+}
 func (r *rig) enable() {
 	p := fixture.Plan(r.w.Config).Policy
-	r.call("policy-apply", client.Args{Policy: p}, nil)
+	r.call("policy-apply", r.reviewed(p), nil)
 	r.sync()
 	r.sync()
 }
@@ -201,10 +210,10 @@ func TestScopeAndRevision(t *testing.T) {
 		t.Fatal("accepted forged worker")
 	}
 	r.w.Config.ID = "worker-one"
-	r.call("policy-preview", client.Args{Policy: p}, nil)
+	intent := r.reviewed(p)
 	var first, second model.Plan
-	r.call("policy-apply", client.Args{Policy: p}, &first)
-	r.call("policy-apply", client.Args{Policy: p}, &second)
+	r.call("policy-apply", intent, &first)
+	r.call("policy-apply", intent, &second)
 	if first.Revision != 1 || second.Revision != 1 {
 		t.Fatal(first, second)
 	}
@@ -212,13 +221,13 @@ func TestScopeAndRevision(t *testing.T) {
 	r.sync()
 	r.sync()
 	p.Interval = "PT1H"
-	r.refused("policy-apply", client.Args{Policy: p}, "STALE_REVISION")
-	r.call("policy-apply", client.Args{Policy: p, Revision: 1}, &second)
+	r.refused("policy-apply", client.Args{Policy: p, PreviewToken: intent.PreviewToken}, "STALE_REVISION")
+	r.call("policy-apply", r.reviewed(p), &second)
 	if second.Revision != 2 {
 		t.Fatal(second)
 	}
 	p.Interval = "PT2H"
-	r.refused("policy-apply", client.Args{Policy: p, Revision: 2}, "FORBIDDEN")
+	r.refused("policy-apply", client.Args{Policy: p, PreviewToken: intent.PreviewToken}, "FORBIDDEN")
 	p.Interval = "PT5M"
 	r.refused("policy-preview", client.Args{Policy: p}, "INVALID_INTERVAL")
 	p.RetentionRef = "keep-1d"
@@ -399,6 +408,17 @@ func TestRecoveryOnAnotherHost(t *testing.T) {
 	r := setup(t)
 	r.enable()
 	b := r.backup()
+	var expired model.RestorePreview
+	r.call("restore-preview", client.Args{Restore: model.RestoreRequest{Policy: b.Policy, SnapshotID: b.SnapshotID, WorkerID: b.WorkerID, TargetRef: "standby"}}, &expired)
+	r.call("restore", client.Args{ID: expired.ID}, nil)
+	// The primary is lost before the next poll. Expiry frees the standby.
+	r.now = r.now.Add(24 * time.Hour)
+	must(t, r.h.Inspect())
+	var old model.Run
+	r.call("run", client.Args{ID: expired.Run.ID}, &old)
+	if old.State != "failed" || old.Code != "EXPIRED" {
+		t.Fatal(old)
+	}
 	reg, err := config.Register(filepath.Join(r.root, "authority"), filepath.Join(r.root, "replacement"), "studio", "spare", r.server.URL)
 	must(t, err)
 	r.h.Config.Workers = append(r.h.Config.Workers, reg)

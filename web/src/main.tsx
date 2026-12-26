@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { api, RequestError, timestamp } from './data'
-import type { Operation, Overview, Projects, Run } from './data'
+import { api, incidentRows, RequestError, timestamp } from './data'
+import type { Incident, Operation, Overview, Projects, Run } from './data'
 import { Icon } from './art'
 import { Sheet } from './dialogs'
 import { Content, pages } from './pages'
@@ -100,7 +100,7 @@ function currentPage(): Page {
   const hash = location.hash.slice(1)
   return Object.hasOwn(pages, hash) ? (hash as Page) : 'overview'
 }
-type View = { data: Overview; list?: Run[]; audit?: Audit[]; section: Page; before?: string }
+type View = { data: Overview; list?: Run[]; audit?: Audit[]; incidents?: Incident[]; section: Page; before?: string }
 function App() {
   const [token, setToken] = useState('')
   const [demo, setDemo] = useState(false)
@@ -188,14 +188,15 @@ function App() {
           location.hash = 'overview'
           return
         }
-        const url =
-          (page === 'snapshots' ? 'snapshots' : 'runs') +
-          (before ? '?before=' + encodeURIComponent(before) : '')
+        const query = before ? '?before=' + encodeURIComponent(before) : ''
+        const url = (page === 'snapshots' ? 'snapshots' : 'runs') + query
+        const incidents = page === 'pulse' ? await call<Incident[]>('incidents' + query) : undefined
+        if (incidents?.some((i) => i.project !== project)) throw new RequestError('PROJECT_MISMATCH')
         const list = page === 'snapshots' || page === 'history' ? await call<Run[]>(url) : undefined
         if (list?.some((run) => run.project !== project)) throw new RequestError('PROJECT_MISMATCH')
         const audit = page === 'audit' ? await call<Audit[]>('audit') : undefined
         if (active) {
-          setView({ data, list, audit, section: page, before })
+          setView({ data, list, audit, incidents, section: page, before })
           setError('')
         }
       } catch (e) {
@@ -272,8 +273,11 @@ function App() {
     setProject(next)
     window.scrollTo(0, 0)
   }
-  const list = view.section === page && view.before === before ? view.list : undefined
-  const cursor = list?.length === 500 ? list.at(-1)?.id : undefined
+  const visible = view.section === page && view.before === before
+  const list = visible ? view.list : undefined
+  const incidents = visible ? view.incidents : undefined
+  const items = incidents ?? list
+  const cursor = items?.length === 500 ? items.at(-1)?.id : undefined
   const navigate = (pages: string[]) => {
     setCursors(pages)
     window.scrollTo(0, 0)
@@ -444,6 +448,7 @@ function App() {
               data={data}
               open={open}
               list={list}
+              incidents={incidents && incidentRows(data.incidents, incidents, !before)}
               audit={view.audit}
             />
           )}

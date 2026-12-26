@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/kravtandr/backup-hub/internal/config"
+	"github.com/kravtandr/backup-hub/internal/hub"
 	"github.com/kravtandr/backup-hub/internal/store"
 )
 
@@ -46,7 +47,7 @@ func exportState(ctx context.Context, path, output string) (err error) {
 	if err = os.WriteFile(filepath.Join(root, ".gitignore"), []byte("*\n"), 0600); err != nil {
 		return err
 	}
-	if err = store.Export(ctx, live.DB, filepath.Join(root, cfg.DB)); err != nil {
+	if err = store.ExportPrepared(ctx, live.DB, filepath.Join(root, cfg.DB), hub.PrepareExport); err != nil {
 		return err
 	}
 	if live.ProjectsDir != "" {

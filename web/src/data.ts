@@ -53,6 +53,8 @@ export type Run = {
   startedAt?: string
   finishedAt?: string
   dataAt?: string
+  testedAt?: string
+  recoveryPointAt?: string
   snapshotId?: string
   code?: string
   targetRef?: string
@@ -68,6 +70,17 @@ export type Incident = {
   delivery: string
   runId?: string
   count: number
+}
+// Keep long-lived active incidents visible on the first history page.
+// Navigate with the original page's cursor, never the merged rows.
+export function incidentRows(active: Incident[], page: Incident[], first: boolean) {
+  if (!first) return page
+  const open = new Map(active.map((item) => [item.id, item]))
+  for (const item of page) {
+    if (item.closed) open.delete(item.id)
+    else open.set(item.id, item)
+  }
+  return [...open.values(), ...page.filter((item) => item.closed)]
 }
 export type Projects = { defaultProject: string; projects: string[] }
 
@@ -109,7 +122,7 @@ export type Overview = {
   notifications: { configured: boolean; id?: string; last?: { state?: string; code?: string; at?: string } }
 }
 export type Preview = { id: string; run: Run & { expiresAt: string }; dataLossWindowSeconds: number }
-export type PolicyPreview = { changed: boolean; next: Plan; previous?: Plan; expectedRevision: number }
+export type PolicyPreview = { changed: boolean; next: Plan; previous?: Plan; expectedRevision: number; previewToken: string }
 export type Operation =
   | { kind: 'execute'; plan: Plan; action: 'backup' | 'verify' }
   | { kind: 'policy'; plan?: Plan }
@@ -144,6 +157,10 @@ export function size(b: number) {
   }
   return b.toLocaleString('ru-RU', { maximumFractionDigits: 1 }) + ' ' + u[i]
 }
+export function utc(s?: string) {
+  if (!s || !Number.isFinite(Date.parse(s))) return '—'
+  return new Date(s).toISOString().slice(0, 19).replace('T', ' ') + ' UTC'
+}
 export function timestamp(s?: string) {
   if (!s || !Number.isFinite(Date.parse(s))) return '—'
   return new Date(s).toLocaleString('ru-RU', {
@@ -162,7 +179,7 @@ export function age(now: string, s?: string) {
 export function freshness(state: Overview, p: Plan) {
   const backup = state.latest[p.name]?.backup
   if (!backup?.dataAt || backup.state !== 'succeeded' || !backup.snapshotId) return 'missing'
-  const age = (Date.parse(state.now) - Date.parse(backup.dataAt)) / 1000
+  const age = (Date.parse(state.now) - Date.parse(backup.recoveryPointAt ?? backup.dataAt)) / 1000
   return age >= -5 && age <= period(p.maxRecoveryPointAge) ? 'fresh' : 'stale'
 }
 export function workerOnline(state: Overview, w: Worker) {
@@ -174,7 +191,7 @@ export function taskStatus(data: Overview, plan: Plan) {
   const online = !!worker && workerOnline(data, worker)
   const pending = plan.revision !== plan.ackRevision
   const fresh = freshness(data, plan)
-  const incident = data.incidents.some((i) => !i.closed && i.kind !== 'worker' && i.subject === plan.name)
+  const incident = data.incidents.some((i) => !i.closed && i.kind !== 'worker' && i.kind !== 'report' && i.subject === plan.name)
   const activeRun = data.runs.find(
     (r) => r.policy === plan.name && r.kind === 'backup' && (r.state === 'queued' || r.state === 'running'),
   )
@@ -195,12 +212,11 @@ export function elapsed(run: Run) {
 }
 export function tested(state: Overview, p: Plan) {
   const latest = state.latest[p.name]
-  return (
-    !!latest?.backup?.snapshotId &&
-    latest.test?.state === 'succeeded' &&
-    latest.test.snapshotId === latest.backup.snapshotId &&
-    latest.test.repositoryId === latest.backup.repositoryId
-  )
+  const backup = latest?.backup
+  if (!backup?.snapshotId || backup.state !== 'succeeded') return false
+  // Older Hubs only identify the latest test, never infer success for a different snapshot.
+  return !!backup.testedAt || (latest.test?.state === 'succeeded' &&
+    latest.test.snapshotId === backup.snapshotId && latest.test.repositoryId === backup.repositoryId)
 }
 export function choices(state: Overview, r: Run) {
   if (r.project !== state.project) return []
@@ -233,6 +249,13 @@ export const states = {
   unknown: 'Нужна проверка',
 }
 export const descriptions: Record<string, string> = {
+  BACKUP_OVERRUN: 'Копирование занимает больше интервала. Проверьте нагрузку и расписание.',
+  CLOCK_SKEW: 'Часы воркера опережают Hub. Возраст копии рассчитан с поправкой.',
+  PLAN_DIVERGED: 'Расписание воркера не совпадает с планом Hub. Владелец должен сверить и утвердить новую ревизию.',
+  REPORT_QUARANTINED: 'Отчёт не соответствует каталогу. Сверьте журнал воркера и данные Hub.',
+  WORKER_REMOVED: 'Воркер больше не зарегистрирован. Проверьте привязку задачи.',
+  DELIVERY_UNCERTAIN: 'Доставка команды не подтверждена. Сверьте состояние цели и журнал воркера.',
+  REVIEW_PREVIOUS_RUN: 'Исход прошлого запуска неизвестен. Нужна сверка владельцем перед повтором.',
   PROJECT_REQUIRED: 'Сначала выберите проект.',
   INVALID_PROJECT: 'Проверьте доступ к выбранному проекту.',
   PROJECT_MISMATCH: 'Проект в ответе не совпал с выбранным. Обновите панель.',
@@ -287,15 +310,16 @@ export type API = <T>(
   method?: string,
   body?: unknown,
   headers?: Record<string, string>,
+  signal?: AbortSignal,
 ) => Promise<T>
 export function api(token: string, onDemo: () => void, project: string): API {
-  return async <T>(path: string, method = 'GET', body?: unknown, headers?: Record<string, string>) => {
+  return async <T>(path: string, method = 'GET', body?: unknown, headers?: Record<string, string>, signal?: AbortSignal) => {
     if (path !== 'projects' && !project) throw new RequestError('PROJECT_REQUIRED')
     const res = await fetch('/v1/' + path, {
       method,
       cache: 'no-store',
       redirect: 'error',
-      signal: AbortSignal.timeout(15000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
       headers: {
         'Content-Type': 'application/json',
         'X-Backup-Hub': 'console',
@@ -319,4 +343,14 @@ export function api(token: string, onDemo: () => void, project: string): API {
       throw new RequestError('PROJECT_MISMATCH')
     return value as T
   }
+}
+
+// Once the dialog owns a run, the most recent 100 in status are no longer
+// authoritative for it. Never replace a terminal state by a stale list row.
+export async function refreshRun(call: API, run: Run, signal: AbortSignal) {
+  if (run.state !== 'queued' && run.state !== 'running' && run.code !== 'DELIVERY_UNCERTAIN') return run
+  const next = await call<Run>('runs/' + encodeURIComponent(run.id), 'GET', undefined, undefined, signal)
+  signal.throwIfAborted()
+  if (next.project !== run.project || next.id !== run.id) throw new RequestError('PROJECT_MISMATCH')
+  return next
 }

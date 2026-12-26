@@ -14,6 +14,14 @@ import (
 
 const Version = "backup-hub/v1"
 
+const (
+	MaxGrants       = 1024
+	MaxRequestBytes = 2 << 20
+	// Leave space for 1024 receipts and a batch of 100 run reports.
+	MaxInventoryBytes = MaxRequestBytes - (512 << 10)
+	ClockTolerance    = 5 * time.Second
+)
+
 var (
 	namePattern   = regexp.MustCompile("^[a-z0-9][a-z0-9._-]{0,62}$")
 	digestPattern = regexp.MustCompile("^[0-9a-f]{64}$")
@@ -90,10 +98,11 @@ type Plan struct {
 }
 
 type PolicyPreview struct {
-	Changed          bool  `json:"changed"`
-	Previous         *Plan `json:"previous"`
-	Next             Plan  `json:"next"`
-	ExpectedRevision int   `json:"expectedRevision"`
+	PreviewToken     string `json:"previewToken"`
+	Changed          bool   `json:"changed"`
+	Previous         *Plan  `json:"previous"`
+	Next             Plan   `json:"next"`
+	ExpectedRevision int    `json:"expectedRevision"`
 }
 
 type ProjectPreview struct {
@@ -173,29 +182,32 @@ type Inventory struct {
 }
 
 type Run struct {
-	ID            string     `json:"id"`
-	Project       string     `json:"project"`
-	Policy        string     `json:"policy"`
-	Revision      int        `json:"revision"`
-	WorkerID      string     `json:"workerId"`
-	Kind          string     `json:"kind"` // backup, verify, test, restore
-	Trigger       string     `json:"trigger"`
-	State         string     `json:"state"`
-	SourceRef     string     `json:"sourceRef"`
-	RepositoryRef string     `json:"repositoryRef"`
-	RepositoryID  string     `json:"repositoryId"`
-	TargetRef     string     `json:"targetRef,omitempty"`
-	SnapshotID    string     `json:"snapshotId,omitempty"`
-	RequestedAt   time.Time  `json:"requestedAt"`
-	ExpiresAt     *time.Time `json:"expiresAt,omitempty"`
-	StartedAt     *time.Time `json:"startedAt,omitempty"`
-	FinishedAt    *time.Time `json:"finishedAt,omitempty"`
-	DataAt        *time.Time `json:"dataAt,omitempty"`
-	Files         uint64     `json:"files"`
-	Bytes         uint64     `json:"bytes"`
-	Code          string     `json:"code,omitempty"`
-	Retryable     bool       `json:"retryable,omitempty"`
-	MonitorFailed bool       `json:"monitorFailed,omitempty"`
+	// Derived by Hub, never evidence supplied by a worker.
+	TestedAt        *time.Time `json:"testedAt,omitempty"`
+	RecoveryPointAt *time.Time `json:"recoveryPointAt,omitempty"`
+	ID              string     `json:"id"`
+	Project         string     `json:"project"`
+	Policy          string     `json:"policy"`
+	Revision        int        `json:"revision"`
+	WorkerID        string     `json:"workerId"`
+	Kind            string     `json:"kind"` // backup, verify, test, restore
+	Trigger         string     `json:"trigger"`
+	State           string     `json:"state"`
+	SourceRef       string     `json:"sourceRef"`
+	RepositoryRef   string     `json:"repositoryRef"`
+	RepositoryID    string     `json:"repositoryId"`
+	TargetRef       string     `json:"targetRef,omitempty"`
+	SnapshotID      string     `json:"snapshotId,omitempty"`
+	RequestedAt     time.Time  `json:"requestedAt"`
+	ExpiresAt       *time.Time `json:"expiresAt,omitempty"`
+	StartedAt       *time.Time `json:"startedAt,omitempty"`
+	FinishedAt      *time.Time `json:"finishedAt,omitempty"`
+	DataAt          *time.Time `json:"dataAt,omitempty"`
+	Files           uint64     `json:"files"`
+	Bytes           uint64     `json:"bytes"`
+	Code            string     `json:"code,omitempty"`
+	Retryable       bool       `json:"retryable,omitempty"`
+	MonitorFailed   bool       `json:"monitorFailed,omitempty"`
 }
 
 func NewRun(p Plan, kind, trigger string, at time.Time) Run {
@@ -209,6 +221,22 @@ func (r Run) Final() bool {
 func (r Run) Full() bool {
 	return r.Kind == "backup" && r.State == "succeeded" && r.Code == "" && !r.Retryable &&
 		Digest(r.SnapshotID) && r.Files > 0 && r.DataAt != nil && !r.DataAt.IsZero()
+}
+
+// Point keeps the original timestamp visible but does not credit a worker
+// for the amount by which its clock was ahead at receipt.
+func (r Run) Point() time.Time {
+	if r.RecoveryPointAt != nil {
+		return *r.RecoveryPointAt
+	}
+	if r.DataAt != nil {
+		return *r.DataAt
+	}
+	return time.Time{}
+}
+func (r Run) Fresh(now time.Time, p Plan) bool {
+	age := now.Sub(r.Point())
+	return r.Full() && age >= -ClockTolerance && age <= Period(p.MaxRecoveryPointAge)
 }
 func (r Run) Key() string { return r.Project + "/" + r.ID }
 func (r Run) Tags() []string {
@@ -229,6 +257,9 @@ type RunRequest struct {
 	Policy string `json:"policy"`
 	Kind   string `json:"kind"`
 }
+type RestoreDecision struct {
+	ReviewedRunID string `json:"reviewedRunId,omitempty"`
+}
 type RestoreRequest struct {
 	Policy     string `json:"policy"`
 	SnapshotID string `json:"snapshotId"`
@@ -245,14 +276,17 @@ type RestorePreview struct {
 }
 
 type SyncRequest struct {
-	Inventory Inventory      `json:"inventory"`
-	Acks      map[string]int `json:"acks"`
-	Reports   []Run          `json:"reports"`
+	SentAt      time.Time         `json:"sentAt"`
+	PlanDigests map[string]string `json:"planDigests"`
+	Inventory   Inventory         `json:"inventory"`
+	Acks        map[string]int    `json:"acks"`
+	Reports     []Run             `json:"reports"`
 }
 type SyncResponse struct {
-	Plans    []Plan   `json:"plans"`
-	Commands []Run    `json:"commands"`
-	Accepted []string `json:"accepted"`
+	Quarantined []string `json:"quarantined,omitempty"`
+	Plans       []Plan   `json:"plans"`
+	Commands    []Run    `json:"commands"`
+	Accepted    []string `json:"accepted"`
 }
 
 type Incident struct {
@@ -274,11 +308,13 @@ type IncidentDetail struct {
 	RecoveryPointAgeSeconds *int64 `json:"recoveryPointAgeSeconds,omitempty"`
 }
 type Audit struct {
-	At      time.Time `json:"at"`
-	Actor   string    `json:"actor"`
-	Action  string    `json:"action"`
-	Subject string    `json:"subject"`
-	Detail  string    `json:"detail,omitempty"`
+	Project  string    `json:"project"`
+	Revision int       `json:"revision,omitempty"`
+	At       time.Time `json:"at"`
+	Actor    string    `json:"actor"`
+	Action   string    `json:"action"`
+	Subject  string    `json:"subject"`
+	Detail   string    `json:"detail,omitempty"`
 }
 type APIError struct {
 	Code        string `json:"code"`

@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"syscall"
 	"time"
 	_ "time/tzdata"
@@ -45,12 +44,12 @@ const usage = `backup-hub — encrypted backups and isolated restores
   ctl --config client.json [--project ID] COMMAND  JSON CLI
 
 Commands:
-  projects | status | capabilities | policies | incidents | audit
+  projects | status | capabilities | policies | incidents [BEFORE_ID] | audit
   project-preview FILE | project-apply FILE EXPECTED_REVISION  (FILE may be -)
   snapshots [POLICY [BEFORE_RUN]] | runs [POLICY [BEFORE_RUN]] | run ID | incident ID
-  policy-preview FILE | policy-apply FILE EXPECTED_REVISION  (FILE may be -)
+  policy-preview FILE | policy-apply FILE PREVIEW_TOKEN  (FILE may be -)
   backup POLICY IDEMPOTENCY_KEY | verify POLICY IDEMPOTENCY_KEY
-  restore-preview POLICY SNAPSHOT_ID WORKER TARGET | restore PLAN_ID
+  restore-preview POLICY SNAPSHOT_ID WORKER TARGET | restore PLAN_ID [REVIEWED_RUN_ID]
   notify-test PROFILE_ID  (owner only, sends an external message)
 `
 
@@ -216,7 +215,14 @@ func ctl(ctx context.Context, c *client.Client, project string, args []string, o
 	a := client.Args{Project: project}
 	command := args[0]
 	switch command {
-	case "projects", "status", "capabilities", "policies", "incidents", "audit":
+	case "incidents":
+		if len(args) > 2 {
+			return errors.New(usage)
+		}
+		if len(args) == 2 {
+			a.Before = args[1]
+		}
+	case "projects", "status", "capabilities", "policies", "audit":
 		if len(args) != 1 {
 			return errors.New(usage)
 		}
@@ -230,7 +236,15 @@ func ctl(ctx context.Context, c *client.Client, project string, args []string, o
 		if len(args) == 3 {
 			a.Before = args[2]
 		}
-	case "incident", "run", "restore", "notify-test":
+	case "restore":
+		if len(args) != 2 && len(args) != 3 {
+			return errors.New(usage)
+		}
+		a.ID = args[1]
+		if len(args) == 3 {
+			a.ReviewedRunID = args[2]
+		}
+	case "incident", "run", "notify-test":
 		if len(args) != 2 {
 			return errors.New(usage)
 		}
@@ -253,11 +267,7 @@ func ctl(ctx context.Context, c *client.Client, project string, args []string, o
 				a.ManifestRevision = args[2]
 			}
 		} else if apply {
-			n, err := strconv.Atoi(args[2])
-			if err != nil || n < 0 {
-				return errors.New("invalid revision")
-			}
-			a.Revision = n
+			a.PreviewToken = args[2]
 		}
 		input := os.Stdin
 		if args[1] != "-" {

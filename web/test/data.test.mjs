@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   api,
+  incidentRows,
   projectFiles,
   choices,
   period,
@@ -180,4 +181,62 @@ test('restore selection excludes incompatible source types and detects clock ske
   }
   assert.equal(workerOnline(data, w), false)
   assert.deepEqual(choices(data, r), [])
+})
+
+test('per-snapshot evidence survives a later drill of a different backup', () => {
+  const backup = { snapshotId: 'second', state: 'succeeded', testedAt: '2026-01-01T00:00:00Z' }
+  const latest = { docs: { backup, test: { snapshotId: 'first', state: 'succeeded' } } }
+  assert.equal(tested({ latest }, { name: 'docs' }), true)
+  delete backup.testedAt
+  assert.equal(tested({ latest }, { name: 'docs' }), false)
+})
+
+test('recovery uses a conservative age and explicit UTC across a repeated hour', async () => {
+  const { utc } = await import('../src/data.ts')
+  const backup = {
+    snapshotId: 's', state: 'succeeded', dataAt: '2026-10-25T02:04:00+02:00',
+    recoveryPointAt: '2026-10-25T00:00:00Z',
+  }
+  assert.equal(utc(backup.dataAt), '2026-10-25 00:04:00 UTC')
+  assert.equal(utc('2026-10-25T02:04:00+01:00'), '2026-10-25 01:04:00 UTC')
+  assert.equal(utc('not a date'), '—')
+  const data = { now: '2026-10-25T00:31:00Z', latest: { docs: { backup } } }
+  assert.equal(freshness(data, { name: 'docs', maxRecoveryPointAge: 'PT30M' }), 'stale')
+})
+
+test('run detail survives timeline eviction, stops at completion and rejects late or foreign results', async () => {
+  const { refreshRun } = await import('../src/data.ts')
+  const controller = new AbortController()
+  const pending = { project: 'shop', id: 'original', state: 'queued' }
+  const recent = Array.from({ length: 101 }, (_, i) => ({ ...pending, id: String(i) }))
+  assert.equal(recent.find((r) => r.id === pending.id), undefined)
+  let calls = 0
+  const update = async (path) => {
+    assert.equal(path, 'runs/original')
+    return { ...pending, state: ++calls === 1 ? 'running' : 'succeeded' }
+  }
+  let row = pending
+  for (const state of ['running', 'succeeded', 'succeeded']) {
+    row = await refreshRun(update, row, controller.signal)
+    assert.equal(row.state, state)
+  }
+  assert.equal(calls, 2)
+  await assert.rejects(refreshRun(async () => ({ ...pending, project: 'other' }), pending, controller.signal), { code: 'PROJECT_MISMATCH' })
+  const inFlight = refreshRun(update, pending, controller.signal)
+  controller.abort()
+  await assert.rejects(inFlight, { name: 'AbortError' })
+})
+
+test('old active incidents stay visible without changing the history cursor', () => {
+  const page = Array.from({ length: 500 }, (_, i) => ({ id: String(i), closed: '2026-01-01' }))
+  const active = [{ id: 'old' }, { id: '1' }, { id: '2' }]
+  delete page[1].closed
+  const rows = incidentRows(active, page, true)
+  assert.deepEqual(rows.slice(0, 2).map((i) => i.id), ['old', '1'])
+  assert.equal(rows.length, 501)
+  assert.equal(new Set(rows.map((i) => i.id)).size, rows.length)
+  assert.equal(rows.find((i) => i.id === '2').closed, '2026-01-01')
+  assert.equal(incidentRows(active, page, false), page)
+  assert.equal(page.length, 500)
+  assert.equal(page.at(-1).id, '499')
 })

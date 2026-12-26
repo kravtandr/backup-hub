@@ -55,7 +55,7 @@ func (c *call) project(apply bool) (any, error) {
 		}
 		result.Changes = append(result.Changes, *change)
 		result.Changed = result.Changed || change.Changed
-		bindings = append(bindings, binding{change.ExpectedRevision, change.Next.WorkerID, change.Next.SourceKind, change.Next.RepositoryID})
+		bindings = append(bindings, binding{change.Next.Revision, change.Next.WorkerID, change.Next.SourceKind, change.Next.RepositoryID})
 	}
 	encoded, err := json.Marshal(struct {
 		Manifest model.ProjectManifest
@@ -68,15 +68,15 @@ func (c *call) project(apply bool) (any, error) {
 	if !apply {
 		return result, nil
 	}
-	header := c.req.Header.Values("If-Match")
-	if len(header) != 1 || len(header[0]) != 66 || header[0][0] != '"' || header[0][65] != '"' || !model.Digest(header[0][1:65]) {
-		return nil, bad("EXPECTED_REVISION_REQUIRED")
+	token, err := c.matchToken()
+	if err != nil {
+		return nil, err
 	}
 	// A retry after a lost response may find the desired state already applied.
 	if !result.Changed {
 		return result, nil
 	}
-	if header[0][1:65] != result.ExpectedRevision {
+	if token != result.ExpectedRevision {
 		return nil, conflict("STALE_REVISION")
 	}
 	for _, change := range result.Changes {

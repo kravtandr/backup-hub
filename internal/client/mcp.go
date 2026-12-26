@@ -23,8 +23,8 @@ type selectPolicy struct {
 	Before string `json:"before,omitempty" jsonschema:"For the next page pass the last run ID from the previous page of up to 500 results"`
 }
 type applyInput struct {
-	Policy   model.Policy `json:"policy"`
-	Revision int          `json:"expectedRevision" jsonschema:"Use the exact expectedRevision returned by policy_preview"`
+	Policy model.Policy `json:"policy"`
+	Token  string       `json:"previewToken" jsonschema:"Exact previewToken returned by policy_preview"`
 }
 type runInput struct {
 	Scope
@@ -74,7 +74,7 @@ func (c *Client) MCP() *mcp.Server {
 	tool(s, c, "project_preview", "project-preview", "Validate the project's backup-hub.json and inspect all proposed changes. Omitted tasks are preserved.", true, func(m model.ProjectManifest) Args { return Args{Manifest: m} })
 	tool(s, c, "project_apply", "project-apply", "Apply the reviewed backup manifest atomically, then check status for worker acknowledgments.", false, func(v applyManifest) Args { return Args{Manifest: v.Manifest, ManifestRevision: v.Revision} })
 	tool(s, c, "policy_preview", "policy-preview", "Validate a proposed backup-hub/v1 policy. Durations use PT6H or P7D.", true, func(p model.Policy) Args { return Args{Policy: p} })
-	tool(s, c, "policy_apply", "policy-apply", "Apply the validated policy if authorized. Wait for ackRevision.", false, func(v applyInput) Args { return Args{Policy: v.Policy, Revision: v.Revision} })
+	tool(s, c, "policy_apply", "policy-apply", "Apply the validated policy if authorized. Wait for ackRevision.", false, func(v applyInput) Args { return Args{Policy: v.Policy, PreviewToken: v.Token} })
 	tool(s, c, "backup_run", "backup", "Request a backup, returning its run ID.", false, run)
 	tool(s, c, "backup_verify", "verify", "Request a full repository read. May incur bandwidth costs.", false, run)
 	tool(s, c, "snapshots_list", "snapshots", "List confirmed backup points.", true, filter)

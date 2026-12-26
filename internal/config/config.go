@@ -387,7 +387,20 @@ func validPG(p *PG, target bool) bool {
 	return filepath.IsAbs(p.Host) || p.Host == "127.0.0.1" || p.Host == "::1" || filepath.IsAbs(p.RootCert)
 }
 
+// PlanDigest identifies the desired state, not mutable receipt metadata.
+func PlanDigest(p model.Plan) string {
+	b, _ := json.Marshal(struct {
+		model.Policy
+		WorkerID, SourceKind, RepositoryID string
+		Revision                           int
+	}{p.Policy, p.WorkerID, p.SourceKind, p.RepositoryID, p.Revision})
+	return Hash(b)
+}
+
 func (w *Worker) Validate() error {
+	if len(w.Rules) > model.MaxGrants {
+		return fmt.Errorf("too many worker rules (maximum %d)", model.MaxGrants)
+	}
 	if w.PollSeconds == 0 {
 		w.PollSeconds = 10
 	}
@@ -463,6 +476,9 @@ func (w *Worker) Validate() error {
 		}
 	}
 	inv := w.Inventory()
+	if data, err := json.Marshal(inv); err != nil || len(data) > model.MaxInventoryBytes {
+		return fmt.Errorf("worker inventory exceeds %d bytes", model.MaxInventoryBytes)
+	}
 	for i, rule := range w.Rules {
 		if !inv.Grants[i].Valid() || !unique("rule:"+rule.SourceRef+"/", rule.RepositoryRef) {
 			return errors.New("invalid rule or unknown resource")
