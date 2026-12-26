@@ -13,7 +13,6 @@ import (
 	"io/fs"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -88,7 +87,10 @@ func (c *call) decode(dst any) error {
 }
 func (c *call) key(s string) string { return c.actor.Project + "/" + s }
 func (c *call) audit(action, subject, detail string) {
-	row := model.Audit{At: c.now, Actor: c.actor.ID, Action: action, Subject: subject, Detail: detail}
+	c.auditPolicy(action, subject, detail, 0)
+}
+func (c *call) auditPolicy(action, subject, detail string, revision int) {
+	row := model.Audit{Project: c.actor.Project, Revision: revision, At: c.now, Actor: c.actor.ID, Action: action, Subject: subject, Detail: detail}
 	c.tx.Put("audit", c.key(fmt.Sprintf("%020d/%s", c.now.UnixNano(), model.ID("a"))), row)
 }
 
@@ -152,28 +154,44 @@ func (h *Hub) Handler(web fs.FS) http.Handler {
 			} else {
 				a, err = h.actor(r)
 			}
-			if err == nil {
-				a, err = scope(a, r, access == "directory")
-			}
 			if err != nil {
 				reject(w, err)
 				return
 			}
-			if access == "owner" && a.Role != "owner" || access == "write" && a.Role == "viewer" {
-				reject(w, denied)
+			// Record only a known actor's own project and a static route pattern,
+			// never a rejected foreign project, user-supplied path or body.
+			c := &call{h: h, actor: a, req: r, now: h.now()}
+			refuse := func(err error) {
+				var f fault
+				if errors.As(err, &f) {
+					if e := h.DB.Within(func(tx *store.Tx) error { c.tx = tx; c.audit("refused", pattern, f.Code); return nil }); e != nil {
+						reject(w, e)
+						return
+					}
+				}
+				reject(w, err)
+			}
+			a, err = scope(a, r, access == "directory")
+			if err != nil {
+				refuse(err)
 				return
 			}
-			data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+			c.actor = a
+			if access == "owner" && a.Role != "owner" || access == "write" && a.Role == "viewer" {
+				refuse(denied)
+				return
+			}
+			data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, model.MaxRequestBytes))
 			if err != nil {
-				reject(w, fault{413, "BODY_LIMIT"})
+				refuse(fault{413, "BODY_LIMIT"})
 				return
 			}
 			if len(data) > 0 && !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-				reject(w, fault{415, "EXPECTED_JSON"})
+				refuse(fault{415, "EXPECTED_JSON"})
 				return
 			}
 			var result any
-			c := &call{h: h, actor: a, req: r, body: data, now: h.now()}
+			c.body = data
 			err = h.DB.Within(func(tx *store.Tx) error {
 				c.tx = tx
 				var err error
@@ -181,13 +199,7 @@ func (h *Hub) Handler(web fs.FS) http.Handler {
 				return err
 			})
 			if err != nil {
-				if r.Method != "GET" && access != "worker" {
-					var f fault
-					if errors.As(err, &f) {
-						_ = h.DB.Within(func(tx *store.Tx) error { c.tx = tx; c.audit("refused", pattern, f.Code); return nil })
-					}
-				}
-				reject(w, err)
+				refuse(err)
 				return
 			}
 			response(w, 200, result)
@@ -216,12 +228,13 @@ func (h *Hub) Handler(web fs.FS) http.Handler {
 		if !c.tx.Get("runs", c.key(c.req.PathValue("id")), &run) {
 			return nil, missing
 		}
-		return run, nil
+		c.ensureHistory()
+		return c.withEvidence(run), nil
 	})
 	handle("GET /v1/snapshots", "read", func(c *call) (any, error) { return c.runList(true) })
 	handle("POST /v1/restores/preview", "write", (*call).previewRestore)
 	handle("POST /v1/restores/{id}/execute", "write", (*call).restore)
-	handle("GET /v1/incidents", "read", func(c *call) (any, error) { return c.incidents(), nil })
+	handle("GET /v1/incidents", "read", (*call).incidents)
 	handle("GET /v1/incidents/{id}", "read", func(c *call) (any, error) {
 		var v model.IncidentDetail
 		if !c.tx.Get("incidents", c.key(c.req.PathValue("id")), &v.Incident) {
@@ -231,14 +244,20 @@ func (h *Hub) Handler(web fs.FS) http.Handler {
 		if v.RunID != "" && c.tx.Get("runs", c.key(v.RunID), &run) {
 			v.Run = &run
 		}
-		if v.Kind != "worker" && c.tx.Get("success", c.key(v.Subject+"/backup"), &last) && last.Full() {
+		if v.Kind != "worker" && v.Kind != "report" && c.tx.Get("success", c.key(v.Subject+"/backup"), &last) && last.Full() {
 			v.LastBackup = &last
-			age := int64(c.now.Sub(*last.DataAt) / time.Second)
+			age := max(0, int64(c.now.Sub(last.Point())/time.Second))
 			v.RecoveryPointAgeSeconds = &age
 		}
 		return v, nil
 	})
-	handle("GET /v1/audit", "owner", func(c *call) (any, error) { return store.Page[model.Audit](c.tx, "audit", c.key(""), true, 250), nil })
+	handle("GET /v1/audit", "owner", func(c *call) (any, error) {
+		events := store.Page[model.Audit](c.tx, "audit", c.key(""), true, 250)
+		for i := range events {
+			events[i].Project = c.actor.Project
+		}
+		return events, nil
+	})
 	handle("POST /v1/notification-profiles/{id}/test", "owner", (*call).testNotification)
 	handle("POST /v1/worker/sync", "worker", (*call).syncWorker)
 	if web != nil {
@@ -252,13 +271,10 @@ func (h *Hub) Handler(web fs.FS) http.Handler {
 		mux.ServeHTTP(w, r)
 	})
 }
-func expectedRevision(s string) (int, error) {
-	if s == "" {
-		return 0, nil
+func (c *call) matchToken() (string, error) {
+	header := c.req.Header.Values("If-Match")
+	if len(header) != 1 || len(header[0]) != 66 || header[0][0] != '"' || header[0][65] != '"' || !model.Digest(header[0][1:65]) {
+		return "", bad("EXPECTED_REVISION_REQUIRED")
 	}
-	rev, err := strconv.Atoi(strings.Trim(s, "\""))
-	if err != nil || rev < 0 {
-		return 0, bad("INVALID_REVISION")
-	}
-	return rev, nil
+	return header[0][1:65], nil
 }

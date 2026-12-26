@@ -1,24 +1,27 @@
 package hub
 
 import (
-	"cmp"
 	"reflect"
 	"slices"
 	"time"
 
+	"github.com/kravtandr/backup-hub/internal/config"
 	"github.com/kravtandr/backup-hub/internal/model"
 	"github.com/kravtandr/backup-hub/internal/store"
 )
 
+func (c *call) registered(id string) bool {
+	for _, reg := range c.h.Config.Workers {
+		if reg.Project == c.actor.Project && reg.ID == id {
+			return true
+		}
+	}
+	return false
+}
 func (c *call) inventories() []model.Inventory {
 	list := store.List[model.Inventory](c.tx, "inventory", c.key(""))
 	return slices.DeleteFunc(list, func(i model.Inventory) bool {
-		for _, reg := range c.h.Config.Workers {
-			if reg.ID == i.WorkerID && reg.Project == i.Project {
-				return false
-			}
-		}
-		return true
+		return !c.registered(i.WorkerID)
 	})
 }
 func (c *call) capabilities() (any, error) {
@@ -30,6 +33,7 @@ func (c *call) capabilities() (any, error) {
 		"workers": c.inventories(), "actions": actions}, nil
 }
 func (c *call) status() (any, error) {
+	c.ensureHistory()
 	runs := c.recent("timeline", "", "", 100)
 	policies := store.List[model.Plan](c.tx, "plans", c.key(""))
 	summary := map[string]map[string]model.Run{}
@@ -38,7 +42,7 @@ func (c *call) status() (any, error) {
 		for _, kind := range []string{"backup", "verify", "test", "restore"} {
 			var v model.Run
 			if c.tx.Get("success", c.key(plan.Name+"/"+kind), &v) {
-				latest[kind] = v
+				latest[kind] = c.withEvidence(v)
 			}
 		}
 		summary[plan.Name] = latest
@@ -50,7 +54,7 @@ func (c *call) status() (any, error) {
 		channel = map[string]any{"configured": true, "id": profile.ID, "last": last}
 	}
 	return map[string]any{"now": c.now, "project": c.actor.Project, "actor": c.actor.ID, "role": c.actor.Role,
-		"policies": policies, "runs": runs, "latest": summary, "workers": c.inventories(), "incidents": c.incidents(), "notifications": channel, "offlineAfterSeconds": c.h.Config.OfflineAfterSeconds}, nil
+		"policies": policies, "runs": runs, "latest": summary, "workers": c.inventories(), "incidents": c.openIncidents(), "notifications": channel, "offlineAfterSeconds": c.h.Config.OfflineAfterSeconds}, nil
 }
 
 func (c *call) policy(apply bool) (any, error) {
@@ -68,23 +72,22 @@ func (c *call) policy(apply bool) (any, error) {
 	if !apply {
 		return change, nil
 	}
-	if !change.Changed {
-		return change.Next, nil
-	}
-	rev, err := expectedRevision(c.req.Header.Get("If-Match"))
+	rev, err := c.matchToken()
 	if err != nil {
 		return nil, err
 	}
-	if rev != change.ExpectedRevision {
+	if rev != change.PreviewToken {
 		return nil, conflict("STALE_REVISION")
 	}
-	c.savePolicy(change.Next)
+	if change.Changed {
+		c.savePolicy(change.Next)
+	}
 	return change.Next, nil
 }
 
 func (c *call) savePolicy(plan model.Plan) {
 	c.tx.Put("plans", c.key(plan.Name), plan)
-	c.audit("policy.apply", plan.Name, "accepted")
+	c.auditPolicy("policy.apply", plan.Name, "accepted", plan.Revision)
 }
 
 func (c *call) prepare(p model.Policy, plans []model.Plan, inventory []model.Inventory) (*model.PolicyPreview, error) {
@@ -127,11 +130,17 @@ func (c *call) prepare(p model.Policy, plans []model.Plan, inventory []model.Inv
 		}
 	}
 	plan := prev
-	changed := !exists || !reflect.DeepEqual(prev.Policy, p)
+	var conflictAt int
+	divergent := exists && c.tx.Get("conflict", c.key(p.Name), &conflictAt) && conflictAt >= prev.Revision
+	if divergent && c.actor.Role != "owner" {
+		return nil, conflict("PLAN_DIVERGED")
+	}
+	changed := !exists || divergent || !reflect.DeepEqual(prev.Policy, p)
 	if changed {
 		plan.Policy = p
 		plan.SourceKind = choice.SourceKind
-		plan.Revision++
+		plan.Revision = max(prev.Revision, conflictAt) + 1
+		plan.AckRevision = 0
 		plan.WorkerID = host
 		plan.RepositoryID = choice.RepositoryID
 		plan.UpdatedAt = c.now
@@ -143,7 +152,7 @@ func (c *call) prepare(p model.Policy, plans []model.Plan, inventory []model.Inv
 	if exists {
 		old = &prev
 	}
-	return &model.PolicyPreview{Changed: changed, Previous: old, Next: plan, ExpectedRevision: prev.Revision}, nil
+	return &model.PolicyPreview{PreviewToken: config.PlanDigest(plan), Changed: changed, Previous: old, Next: plan, ExpectedRevision: prev.Revision}, nil
 }
 
 func (c *call) recent(bucket, policy, before string, limit int) []model.Run {
@@ -160,13 +169,14 @@ func (c *call) recent(bucket, policy, before string, limit int) []model.Run {
 	for _, id := range ids {
 		var r model.Run
 		if c.tx.Get("runs", c.key(id), &r) {
-			out = append(out, r)
+			out = append(out, c.withEvidence(r))
 		}
 	}
 	return out
 }
 
 func (c *call) runList(snapshots bool) (any, error) {
+	c.ensureHistory()
 	policy := c.req.URL.Query().Get("policy")
 	if policy != "" && !model.Name(policy) {
 		return nil, bad("INVALID_NAME")
@@ -201,9 +211,11 @@ func (c *call) saveRun(r model.Run) {
 		c.tx.Put("snapshots", c.key(r.Policy+"/"+r.SnapshotID), r.ID)
 	}
 	if r.Final() || r.State == "running" {
+		c.tx.Delete("unissued", r.Key())
 		c.tx.Delete("commands", c.key(r.WorkerID+"/"+r.ID))
 	}
 	if r.State == "queued" {
+		c.tx.Put("unissued", r.Key(), true)
 		c.tx.Put("commands", c.key(r.WorkerID+"/"+r.ID), r)
 	}
 }
@@ -233,33 +245,20 @@ func (c *call) launch() (any, error) {
 	if !c.tx.Get("plans", c.key(body.Policy), &plan) {
 		return nil, missing
 	}
+	if !c.registered(plan.WorkerID) {
+		return nil, conflict("WORKER_REMOVED")
+	}
 	if plan.Revision != plan.AckRevision {
 		return nil, conflict("WAITING_FOR_WORKER")
 	}
 	r := model.NewRun(plan, body.Kind, "manual", c.now)
-	if err := c.admit(r); err != nil {
+	if err := c.admit(r, ""); err != nil {
 		return nil, err
 	}
 	c.tx.Put("requests", binding, r.ID)
 	c.saveRun(r)
-	c.audit("run."+r.Kind, r.Policy, r.ID)
+	c.auditPolicy("run."+r.Kind, r.Policy, r.ID, r.Revision)
 	return r, nil
-}
-
-func (c *call) admit(r model.Run) error {
-	key := c.key(r.Policy + "/" + r.Kind)
-	var last string
-	var v model.Run
-	if c.tx.Get("last-request", key, &last) && c.tx.Get("runs", c.key(last), &v) {
-		if !v.Final() {
-			return conflict("ALREADY_RUNNING")
-		}
-		if c.now.Sub(v.RequestedAt) < 10*time.Second {
-			return fault{429, "TOO_FREQUENT"}
-		}
-	}
-	c.tx.Put("last-request", key, r.ID)
-	return nil
 }
 
 func (c *call) target(p model.Plan, worker, ref string) (model.Target, error) {
@@ -309,16 +308,16 @@ func (c *call) previewRestore() (any, error) {
 	run.Files = snap.Files
 	run.Bytes = snap.Bytes
 	run.TargetRef = in.TargetRef
-	plan := model.RestorePreview{ID: model.ID("restore"), Actor: c.actor.ID, Run: run, Isolated: true, DataLossWindowSeconds: max(0, int64(c.now.Sub(*snap.DataAt)/time.Second))}
+	plan := model.RestorePreview{ID: model.ID("restore"), Actor: c.actor.ID, Run: run, Isolated: true, DataLossWindowSeconds: max(0, int64(c.now.Sub(snap.Point())/time.Second))}
 	c.tx.Put("previews", c.key(plan.ID), plan)
-	c.audit("restore.preview", p.Name, plan.ID)
+	c.auditPolicy("restore.preview", p.Name, plan.ID, p.Revision)
 	return plan, nil
 }
 
 func (c *call) restore() (any, error) {
+	var decision model.RestoreDecision
 	if len(c.body) > 0 {
-		var empty struct{}
-		if err := c.decode(&empty); err != nil {
+		if err := c.decode(&decision); err != nil {
 			return nil, err
 		}
 	}
@@ -345,32 +344,16 @@ func (c *call) restore() (any, error) {
 	if err != nil || (r.Kind == "test") != (dest.Purpose == "test") {
 		return nil, denied
 	}
-	if err := c.admit(r); err != nil {
+	r.RequestedAt = c.now
+	if err := c.admit(r, decision.ReviewedRunID); err != nil {
 		return nil, err
 	}
 	plan.Executed = true
 	c.tx.Put("previews", c.key(plan.ID), plan)
 	c.saveRun(r)
-	c.audit("restore.execute", r.Policy, r.ID)
+	c.auditPolicy("restore.execute", r.Policy, r.ID, r.Revision)
 	if r.Kind == "restore" {
 		c.alertRun(r)
 	}
 	return r, nil
-}
-
-func (c *call) incidents() []model.Incident {
-	all := store.List[model.Incident](c.tx, "incidents", c.key(""))
-	slices.SortFunc(all, func(a, b model.Incident) int {
-		if (a.Closed == nil) != (b.Closed == nil) {
-			return cmp.Compare(boolInt(a.Closed != nil), boolInt(b.Closed != nil))
-		}
-		return b.Opened.Compare(a.Opened)
-	})
-	return all
-}
-func boolInt(v bool) int {
-	if v {
-		return 1
-	}
-	return 0
 }

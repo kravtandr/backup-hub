@@ -31,7 +31,7 @@ make demo
 
 Open [127.0.0.1:8787](http://127.0.0.1:8787). The demo creates temporary keys and real encrypted snapshots of synthetic files. Switch between `studio` (three jobs) and `shop` (one job). Both have a `documents` job with different data, workers and storage. Use the extra `archive` source in the first project to create your own job. Select “Восстановить” (Restore) to preview a restore plan. Choose `sandbox` for a disposable test or `recovery` to keep the result until you stop the demo.
 
-The demo listens on loopback only and requires no browser token. Anyone on the machine who can reach that port can control the demo. Never expose this port through a proxy. Press `Ctrl+C` to remove the sandbox. To choose a different port after building, run `.build/backup-hub demo --port 18787`.
+The demo listens on loopback only and requires no browser token. Anyone on the machine who can reach that port can control the demo. Never expose this port through a proxy. Press `Ctrl+C` to remove the sandbox. To choose a different port after building, run `PATH="$PWD/.tools/bin:$PATH" .build/backup-hub demo --port 18787`.
 
 ## Docker Compose and k3s
 
@@ -83,11 +83,12 @@ Use the agent client in a third terminal. The CLI prints JSON. To use the consol
 bhctl() { .build/backup-hub ctl --config .runtime/studio/agent/client.json "$@"; }
 bhctl capabilities
 bhctl policy-preview examples/documents.json
-bhctl policy-apply examples/documents.json 0
+read -r PREVIEW_TOKEN  # Paste previewToken after reviewing the plan
+bhctl policy-apply examples/documents.json "$PREVIEW_TOKEN"
 bhctl status
 ```
 
-For a new job, `expectedRevision` is zero. For updates, supply the number from the current plan. Once `ackRevision` matches `revision`, start the first backup.
+For both creation and updates of a single job, review `next` (including the worker and full repository ID) and use `previewToken` from that response. The numeric `expectedRevision` is informational only. On `STALE_REVISION`, preview and review again. Once `ackRevision` matches `revision`, start the first backup.
 
 ```sh
 bhctl backup documents first-documents
@@ -95,7 +96,9 @@ bhctl runs documents
 bhctl snapshots documents
 ```
 
-If the response is lost, retry with the same key. Use a new key for a new operation. After the first successful backup, the worker runs its first scheduled restore test automatically. Look for `latest.documents.test` in `status` and compare its `snapshotId` with the backup's snapshot ID. [Restore data and verify the result](docs/recovery.md).
+If the response is lost, retry with the same key. Use a new key for a new operation. After the first successful backup, the worker runs its first scheduled restore test automatically. Check `testedAt` on the exact snapshot in `snapshots`; the latest test of the job may refer to a different snapshot. [Restore data and verify the result](docs/recovery.md).
+
+Coordinate upgrades: export state first, then upgrade Hub, workers and clients in that order. An old worker's numeric acknowledgment without a plan digest no longer counts. If `PLAN_DIVERGED` appears after a rollback, the owner must reconcile and approve a new revision. `status` lists only open incidents; page through history with `bhctl incidents` and `bhctl incidents "$LAST_INCIDENT_ID"` (up to 500 entries). [Reconciliation procedure](docs/recovery.md).
 
 ## Projects and agent configuration
 
@@ -144,7 +147,7 @@ The repository includes the [backup-hub skill](skills/backup-hub/SKILL.md). For 
 
 | Command | Checks |
 |---|---|
-| `make hooks` | Activate the native hook in a fresh clone after `make setup`. Preserve existing hooks |
+| `make hooks` | After `make setup`, dispatch to the active worktree. Preserve unrelated hooks. Only with approval for the legacy native symlink: `MIGRATE_HOOK=1 make hooks` |
 | `git hook run pre-commit` | Run the hook without creating a commit |
 | `make lint` | gofmt, go vet and TypeScript |
 | `make test-fast` | Short Go suite and console tests without external services |

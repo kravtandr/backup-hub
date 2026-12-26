@@ -40,26 +40,34 @@ type Args struct {
 	Manifest         model.ProjectManifest
 	ManifestRevision string
 	Policy           model.Policy
-	Revision         int
+	PreviewToken     string
 	Key              string
 	Name             string
 	ID               string
 	Before           string
 	Restore          model.RestoreRequest
+	ReviewedRunID    string
 }
 type request struct {
-	method, path    string
-	payload         any
-	rev             int
-	projectRevision string
-	key             string
+	method, path string
+	payload      any
+	match        string
+	key          string
 }
 
 func route(action string, a Args) (request, error) {
 	read := func(path string) request { return request{method: "GET", path: path} }
 	invalid := errors.New("invalid operation arguments")
 	switch action {
-	case "projects", "status", "capabilities", "policies", "incidents", "audit":
+	case "incidents":
+		if a.Before == "" {
+			return read(action), nil
+		}
+		if !model.Name(a.Before) {
+			return request{}, invalid
+		}
+		return read(action + "?before=" + url.QueryEscape(a.Before)), nil
+	case "projects", "status", "capabilities", "policies", "audit":
 		return read(action), nil
 	case "project-preview", "project-apply":
 		if !model.Name(a.Manifest.Project) {
@@ -72,7 +80,7 @@ func route(action string, a Args) (request, error) {
 		if !model.Digest(a.ManifestRevision) {
 			return request{}, invalid
 		}
-		return request{method: "PUT", path: path, payload: a.Manifest, projectRevision: a.ManifestRevision}, nil
+		return request{method: "PUT", path: path, payload: a.Manifest, match: a.ManifestRevision}, nil
 	case "runs", "snapshots":
 		query := url.Values{}
 		if a.Name != "" {
@@ -99,10 +107,10 @@ func route(action string, a Args) (request, error) {
 	case "policy-preview":
 		return request{method: "POST", path: "policies/preview", payload: a.Policy}, nil
 	case "policy-apply":
-		if !model.Name(a.Policy.Name) || !model.Name(a.Policy.Project) || a.Revision < 0 {
+		if !model.Name(a.Policy.Name) || !model.Name(a.Policy.Project) || !model.Digest(a.PreviewToken) {
 			return request{}, invalid
 		}
-		return request{method: "PUT", path: "policies/" + a.Policy.Project + "/" + a.Policy.Name, payload: a.Policy, rev: a.Revision}, nil
+		return request{method: "PUT", path: "policies/" + a.Policy.Project + "/" + a.Policy.Name, payload: a.Policy, match: a.PreviewToken}, nil
 	case "backup", "verify":
 		if !model.Name(a.Key) || !model.Name(a.Name) {
 			return request{}, invalid
@@ -115,6 +123,12 @@ func route(action string, a Args) (request, error) {
 			return request{}, invalid
 		}
 		path := "restores/" + a.ID + "/execute"
+		if action == "restore" && a.ReviewedRunID != "" {
+			if !model.RunID(a.ReviewedRunID) {
+				return request{}, invalid
+			}
+			return request{method: "POST", path: path, payload: model.RestoreDecision{ReviewedRunID: a.ReviewedRunID}}, nil
+		}
 		if action == "notify-test" {
 			path = "notification-profiles/" + a.ID + "/test"
 		}
@@ -158,11 +172,8 @@ func (c *Client) Do(ctx context.Context, action string, a Args) (json.RawMessage
 	if spec.key != "" {
 		req.Header.Set("Idempotency-Key", spec.key)
 	}
-	if spec.rev > 0 {
-		req.Header.Set("If-Match", fmt.Sprintf("\"%d\"", spec.rev))
-	}
-	if spec.projectRevision != "" {
-		req.Header.Set("If-Match", `"`+spec.projectRevision+`"`)
+	if spec.match != "" {
+		req.Header.Set("If-Match", `"`+spec.match+`"`)
 	}
 	res, err := c.http.Do(req)
 	if err != nil {

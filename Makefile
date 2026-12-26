@@ -22,10 +22,12 @@ lint:
 test-fast:
 	$(GO) test -short -count=1 ./...
 	npm --prefix web test
+	node --test scripts/test/*.test.mjs
 
 test:
 	$(GO) test -race -count=1 ./...
 	npm --prefix web test
+	node --test scripts/test/*.test.mjs
 	$(MAKE) test-storage
 	$(MAKE) test-postgres
 

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/kravtandr/backup-hub/internal/config"
+	"github.com/kravtandr/backup-hub/internal/model"
 	"github.com/kravtandr/backup-hub/internal/store"
 )
 
@@ -34,6 +35,16 @@ func TestExportOfLiveHub(t *testing.T) {
 		}
 	}
 	change("before")
+	plan := model.Plan{Policy: model.Policy{Project: "studio", BackupSpec: model.BackupSpec{Name: "documents"}}, Revision: 2, AckRevision: 2}
+	cmd := model.Run{Project: "studio", ID: model.ID("run"), State: "queued"}
+	if err = active.Within(func(tx *store.Tx) error {
+		tx.Put("plans", "studio/documents", plan)
+		tx.Put("commands", "studio/primary/"+cmd.ID, cmd)
+		tx.Put("unissued", cmd.Key(), true)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	out := filepath.Join(root, "private export")
 	args := []string{"export-state", "--config", path, "--dir", out}
 	if err := run(t.Context(), args, io.Discard); err != nil {
@@ -62,6 +73,23 @@ func TestExportOfLiveHub(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer recovery.Close()
+	for _, db := range []*store.DB{active, recovery} {
+		if err = db.Within(func(tx *store.Tx) error {
+			var p model.Plan
+			var queued model.Run
+			var unissued bool
+			if !tx.Get("commands", "studio/primary/"+cmd.ID, &queued) || queued.ID != cmd.ID || !tx.Get("plans", "studio/documents", &p) || p.Revision != 2 {
+				t.Fatal("export lost history")
+			}
+			marker := tx.Get("unissued", cmd.Key(), &unissued) && unissued
+			if marker != (db == active) || (p.AckRevision == 2) != (db == active) {
+				t.Fatal("incorrect exported receipts", marker, p)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err = recovery.Within(func(tx *store.Tx) error {
 		var value string
 		if !tx.Get("metadata", "last", &value) || value != "before" {

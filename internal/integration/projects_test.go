@@ -101,7 +101,7 @@ func TestProjectManifest(t *testing.T) {
 	// One intervening change prevents the other job being written as well.
 	other := model.Policy{APIVersion: model.Version, Project: w.Project, BackupSpec: second}
 	other.Interval = "PT4H"
-	r.call("policy-apply", client.Args{Policy: other, Revision: 1}, nil)
+	r.call("policy-apply", r.reviewed(other), nil)
 	r.refused("project-apply", a, "STALE_REVISION")
 	var after []model.Plan
 	r.call("policies", client.Args{}, &after)
@@ -179,7 +179,9 @@ func TestConnectedProjects(t *testing.T) {
 	reject("policy-preview", client.Args{Project: "other", Policy: fixture.Plan(r.w.Config).Policy}, "FORBIDDEN")
 	r.enable()
 	p := fixture.Plan(wc).Policy
-	owner("policy-apply", client.Args{Policy: p}, nil)
+	var reviewed model.PolicyPreview
+	owner("policy-preview", client.Args{Policy: p}, &reviewed)
+	owner("policy-apply", client.Args{Policy: p, PreviewToken: reviewed.PreviewToken}, nil)
 	must(t, other.Sync(r.ctx))
 	must(t, other.Sync(r.ctx))
 	// Same actor, operation key, policy, source and storage alias across projects.

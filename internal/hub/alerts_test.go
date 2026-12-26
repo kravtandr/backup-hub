@@ -195,3 +195,56 @@ func TestLastRecoveryPointAgeNotHeartbeat(t *testing.T) {
 		t.Fatal("missing or duplicate digest", s.payloads)
 	}
 }
+
+func TestOfflineSummary(t *testing.T) {
+	h, clock, _ := alertsHarness(t)
+	at := *clock
+	h.Config.Workers = []config.Registration{{Project: "shop", ID: "primary"}}
+	h.Config.OfflineAfterSeconds = 3600
+	policy := model.Plan{Policy: model.Policy{Project: "shop", BackupSpec: model.BackupSpec{Name: "orders", MaxRecoveryPointAge: "PT6H"}}, WorkerID: "primary", Revision: 1, CreatedAt: at.Add(-6 * time.Hour)}
+	good := model.NewRun(policy, "backup", "schedule", at.Add(-time.Hour))
+	bad := model.NewRun(policy, "backup", "schedule", at.Add(-2*time.Hour))
+	bad.StartedAt = &bad.RequestedAt
+	bad.Finish("failed", "STORAGE_FULL", bad.RequestedAt.Add(time.Minute))
+	good.StartedAt = &good.RequestedAt
+	good.DataAt = good.StartedAt
+	good.SnapshotID = strings.Repeat("a", 64)
+	good.Files = 1
+	good.Finish("succeeded", "", good.RequestedAt.Add(time.Minute))
+	// report arrival order is keyed by random run IDs in the worker outbox
+	good.ID = "run-" + strings.Repeat("1", 32)
+	bad.ID = "run-" + strings.Repeat("9", 32)
+	if err := h.DB.Within(func(tx *store.Tx) error {
+		tx.Put("plans", "shop/orders", policy)
+		c := call{tx: tx, h: h, actor: config.Actor{Project: "shop", ID: "primary"}, now: at}
+		if err := c.report(good); err != nil {
+			return err
+		}
+		if e := c.report(bad); e != nil {
+			return e
+		}
+		return c.report(bad)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	*clock = at.Add(3 * time.Hour)
+	if e := h.Inspect(); e != nil {
+		t.Fatal(e)
+	}
+	s := &sender{}
+	if err := h.Deliver(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	var incidents []model.Incident
+	var runs []model.Run
+	if err := h.DB.Within(func(tx *store.Tx) error {
+		incidents = store.List[model.Incident](tx, "incidents", "shop/")
+		runs = store.List[model.Run](tx, "runs", "shop/")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(incidents) != 0 || len(runs) != 2 || len(s.payloads) != 1 || !strings.Contains(s.payloads[0], "Сбоев с прошлой сводки: 1 · STORAGE_FULL") {
+		t.Fatalf("unexpected notification %v or incidents %v", s.payloads, incidents)
+	}
+}

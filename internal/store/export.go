@@ -20,7 +20,13 @@ func readOnly(path string) (*sql.DB, error) {
 
 // Export uses SQLite's own read transaction, including WAL changes. It never
 // competes for the application's exclusive writer lock or replaces an export.
-func Export(ctx context.Context, source, destination string) (err error) {
+func Export(ctx context.Context, source, destination string) error {
+	return ExportPrepared(ctx, source, destination, nil)
+}
+
+// ExportPrepared runs prepare on the private copy, never the live database.
+// Close the writer before the final read-only integrity check.
+func ExportPrepared(ctx context.Context, source, destination string, prepare func(*Tx) error) (err error) {
 	db, err := readOnly(source)
 	if err != nil {
 		return err
@@ -44,6 +50,15 @@ func Export(ctx context.Context, source, destination string) (err error) {
 	}
 	if _, err = db.ExecContext(ctx, "VACUUM INTO ?", destination); err != nil {
 		return err
+	}
+	if prepare != nil {
+		dst, err := Open(destination)
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(dst.Within(prepare), dst.Close()); err != nil {
+			return err
+		}
 	}
 	copy, err := readOnly(destination)
 	if err != nil {

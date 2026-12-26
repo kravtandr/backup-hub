@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/kravtandr/backup-hub/internal/config"
 	"github.com/kravtandr/backup-hub/internal/model"
 	"github.com/kravtandr/backup-hub/internal/store"
 )
@@ -20,12 +21,17 @@ func (c *call) syncWorker() (any, error) {
 	if inv.Project != c.actor.Project || inv.WorkerID != c.actor.ID {
 		return nil, denied
 	}
-	if len(inv.Grants) > 1024 || len(req.Reports) > 200 {
+	if len(inv.Grants) > model.MaxGrants || len(req.Reports) > 200 {
 		return nil, bad("SYNC_LIMIT")
 	}
 	for _, g := range inv.Grants {
 		if !g.Valid() {
 			return nil, bad("INVALID_GRANT")
+		}
+	}
+	for _, r := range req.Reports {
+		if r.WorkerID != inv.WorkerID || r.Project != inv.Project {
+			return nil, denied
 		}
 	}
 	inv.LastSeen = c.now
@@ -45,7 +51,15 @@ func (c *call) syncWorker() (any, error) {
 		}
 		c.incident("binding", plan.Name, "WORKER_REJECTED_POLICY", "", !allowed)
 		ack := req.Acks[plan.Name]
-		if !allowed || ack != plan.Revision {
+		matches := ack == plan.Revision && req.PlanDigests[plan.Name] == config.PlanDigest(plan)
+		divergent := allowed && ack >= plan.Revision && !matches && req.PlanDigests[plan.Name] != ""
+		c.incident("revision", plan.Name, "PLAN_DIVERGED", "", divergent)
+		if divergent {
+			c.tx.Put("conflict", c.key(plan.Name), ack)
+		} else if matches {
+			c.tx.Delete("conflict", c.key(plan.Name))
+		}
+		if !allowed || !matches {
 			ack = 0
 		}
 		if plan.AckRevision != ack {
@@ -56,13 +70,45 @@ func (c *call) syncWorker() (any, error) {
 			resp.Plans = append(resp.Plans, plan)
 		}
 	}
+	// A closing success can arrive before an older failure after an outage.
+	// Process newest first; historical errors still enter the next digest.
+	// Process backups before tests so a manual drill can refer to a point
+	// confirmed in this same batch, independent of outbox key order.
+	slices.SortStableFunc(req.Reports, func(a, b model.Run) int {
+		if a.Kind == "backup" && b.Kind != "backup" {
+			return -1
+		}
+		if b.Kind == "backup" && a.Kind != "backup" {
+			return 1
+		}
+		return compareExecution(b, a)
+	})
 	for _, r := range req.Reports {
+		r.TestedAt, r.RecoveryPointAt = nil, nil
+		if r.Full() {
+			ahead := max(req.SentAt.Sub(c.now), r.DataAt.Sub(c.now))
+			if ahead > model.ClockTolerance {
+				corrected := r.DataAt.Add(-ahead)
+				r.RecoveryPointAt = &corrected
+			}
+		}
 		if err := c.report(r); err != nil {
-			return nil, err
+			// Only validation errors are isolated. Store errors still abort the whole transaction.
+			if !model.RunID(r.ID) {
+				return nil, err
+			}
+			key := c.key(inv.WorkerID + "/" + r.ReportID())
+			if !c.tx.Get("quarantine", key, &model.Run{}) {
+				c.tx.Put("quarantine", key, r)
+				c.audit("report.quarantined", r.ID, err.Error())
+				c.incident("report", inv.WorkerID, "REPORT_QUARANTINED", r.ID, true)
+			}
+			resp.Quarantined = append(resp.Quarantined, r.ReportID())
+			continue
 		}
 		resp.Accepted = append(resp.Accepted, r.ReportID())
 	}
-	resp.Commands = store.Page[model.Run](c.tx, "commands", c.key(inv.WorkerID+"/"), false, 100)
+	resp.Commands = c.commands(inv.WorkerID)
 	return resp, nil
 }
 
@@ -90,9 +136,13 @@ func (c *call) report(r model.Run) error {
 			saved.Kind != "backup" && saved.SnapshotID != r.SnapshotID {
 			return denied
 		}
-		if saved.Final() {
+		if saved.Final() && !(saved.State == "unknown" && saved.Code == "DELIVERY_UNCERTAIN") {
 			return nil
 		}
+		// A late running receipt also supersedes delivery uncertainty: an
+		// owner must not authorize another attempt while this one is active.
+		// Retain the Hub's original deadline on late receipts.
+		r.ExpiresAt = saved.ExpiresAt
 	} else if r.Trigger != "schedule" || r.WorkerID != plan.WorkerID || !slices.Contains([]string{"backup", "test"}, r.Kind) {
 		return denied
 	}
@@ -103,29 +153,59 @@ func (c *call) report(r model.Run) error {
 	orderKey := c.key(r.Policy + "/" + r.Kind)
 	var prev model.Run
 	if r.State == "succeeded" {
-		if !c.tx.Get("success", orderKey, &prev) || newer(r, prev) {
+		if !c.tx.Get("success", orderKey, &prev) || newerSuccess(r, prev) {
 			c.tx.Put("success", orderKey, r)
 		}
+		if r.Kind == "test" && r.FinishedAt != nil {
+			c.indexTest(r)
+			var backup, drill model.Run
+			if plan.RestoreTest != nil && r.TargetRef == plan.RestoreTest.TargetRef && r.Revision == plan.Revision && r.WorkerID == plan.WorkerID &&
+				(r.Trigger == "schedule" || c.tx.Get("success", c.key(r.Policy+"/backup"), &backup) && backup.SnapshotID == r.SnapshotID) &&
+				(!c.tx.Get("drill", c.key(r.Policy), &drill) || compareExecution(r, drill) > 0) {
+				c.tx.Put("drill", c.key(r.Policy), r)
+			}
+		}
+	} else {
+		c.countFailure(r)
 	}
 	var last model.Run
-	if !c.tx.Get("outcome", orderKey, &last) || newer(r, last) {
+	current := !c.tx.Get("outcome", orderKey, &last) || compareExecution(r, last) > 0
+	if current {
 		c.tx.Put("outcome", orderKey, r)
 		c.incident(r.Kind, r.Policy, r.Code, r.ID, r.State != "succeeded")
 		if r.Kind == "backup" && r.Full() {
 			c.incident("monitor", r.Policy, "MONITOR_UNREACHABLE", r.ID, r.MonitorFailed)
-			if c.now.Sub(*r.DataAt) <= model.Period(plan.MaxRecoveryPointAge) {
+			c.incident("clock", r.Policy, "CLOCK_SKEW", r.ID, r.RecoveryPointAt != nil)
+			c.incident("overload", r.Policy, "BACKUP_OVERRUN", r.ID, model.Period(plan.Interval) > 0 && r.FinishedAt.Sub(*r.StartedAt) >= model.Period(plan.Interval))
+			if r.Fresh(c.now, plan) {
 				c.incident("stale", r.Policy, "", "", false)
 			}
 		}
+	}
+	if current || r.Kind == "restore" {
 		c.alertRun(r)
 	}
-	c.audit("run."+r.State, r.Policy, r.ID)
+	c.auditPolicy("run."+r.State, r.Policy, r.ID, r.Revision)
 	return nil
 }
 
-func newer(a, b model.Run) bool {
-	if a.DataAt != nil && b.DataAt != nil && a.Kind == "backup" && b.Kind == "backup" && !a.DataAt.Equal(*b.DataAt) {
-		return a.DataAt.After(*b.DataAt)
+func compareExecution(a, b model.Run) int {
+	for _, pair := range [][2]*time.Time{{a.FinishedAt, b.FinishedAt}, {a.StartedAt, b.StartedAt}} {
+		if pair[0] == nil && pair[1] != nil {
+			return -1
+		}
+		if pair[0] != nil && pair[1] == nil {
+			return 1
+		}
+		if pair[0] != nil && !pair[0].Equal(*pair[1]) {
+			return pair[0].Compare(*pair[1])
+		}
 	}
-	return a.RequestedAt.After(b.RequestedAt)
+	return a.RequestedAt.Compare(b.RequestedAt)
+}
+func newerSuccess(a, b model.Run) bool {
+	if a.Kind == "backup" && !a.Point().Equal(b.Point()) {
+		return a.Point().After(b.Point())
+	}
+	return compareExecution(a, b) > 0
 }
