@@ -53,13 +53,15 @@ type Reliability struct {
 	Open        int            `json:"openIncidents"`
 }
 type ProjectSummary struct {
-	Project  string `json:"project"`
-	Policies int    `json:"policies"`
-	Fresh    int    `json:"fresh"`
-	Tested   int    `json:"tested"`
-	Offline  int    `json:"offline"`
-	Pending  int    `json:"pending"`
-	Open     int    `json:"openIncidents"`
+	Project  string          `json:"project"`
+	Policies int             `json:"policies"`
+	Fresh    int             `json:"fresh"`
+	Tested   int             `json:"tested"`
+	Offline  int             `json:"offline"`
+	Pending  int             `json:"pending"`
+	Open     int             `json:"openIncidents"`
+	Workers  int             `json:"workers"`
+	Storage  []StorageStatus `json:"storage"`
 }
 
 func duration(r model.Run) *float64 {
@@ -148,26 +150,7 @@ func (c call) summary() (any, error) {
 	list := []ProjectSummary{}
 	for _, project := range append([]string{c.actor.Project}, c.actor.Projects...) {
 		c.actor.Project = project
-		row := ProjectSummary{Project: project, Open: c.tx.Count("open", c.key(""))}
-		for _, w := range c.workerHealth() {
-			if !w.Online {
-				row.Offline++
-			}
-		}
-		for _, p := range store.List[model.Plan](c.tx, "plans", c.key("")) {
-			row.Policies++
-			if p.AckRevision != p.Revision {
-				row.Pending++
-			}
-			var b model.Run
-			if c.tx.Get("success", c.key(p.Name+"/backup"), &b) && b.Fresh(c.now, p) {
-				row.Fresh++
-				if c.withEvidence(b).TestedAt != nil {
-					row.Tested++
-				}
-			}
-		}
-		list = append(list, row)
+		list = append(list, c.projectSummary())
 	}
 	return list, nil
 }

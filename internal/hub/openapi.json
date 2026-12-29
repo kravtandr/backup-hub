@@ -1430,6 +1430,108 @@
         },
         "additionalProperties": false
       },
+      "StorageUsage": {
+        "type": "object",
+        "description": "Observation in bytes. Volume use includes reserved space. Current objects exclude previous versions. Omitted availableBytes means unknown, not zero. Check stale and at before reporting remaining capacity.",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "volume",
+              "quota",
+              "usage",
+              "current-objects"
+            ]
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "usedBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalBytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "availableBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "daysLeft": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "kind",
+          "at",
+          "stale",
+          "usedBytes"
+        ],
+        "additionalProperties": false
+      },
+      "StorageStatus": {
+        "type": "object",
+        "description": "One worker destination or explicitly shared pool. Online refers to the worker, not a storage probe. Counts are tasks; latestPointAt is the newest trusted point.",
+        "properties": {
+          "workerId": {
+            "type": "string"
+          },
+          "pool": {
+            "type": "string"
+          },
+          "repositoryRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          },
+          "backend": {
+            "type": "string",
+            "enum": [
+              "local",
+              "rest",
+              "sftp",
+              "s3",
+              "unknown",
+              "mixed"
+            ]
+          },
+          "online": {
+            "type": "boolean"
+          },
+          "policies": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "fresh": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "latestPointAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/StorageUsage"
+          }
+        },
+        "required": [
+          "workerId",
+          "repositoryRefs",
+          "backend",
+          "online",
+          "policies",
+          "fresh"
+        ],
+        "additionalProperties": false
+      },
       "ProjectSummary": {
         "type": "object",
         "properties": {
@@ -1459,6 +1561,16 @@
           "openIncidents": {
             "type": "integer",
             "minimum": 0
+          },
+          "workers": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "storage": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StorageStatus"
+            }
           }
         },
         "additionalProperties": false
@@ -2549,7 +2661,7 @@
     "/v1/summary": {
       "get": {
         "operationId": "projectSummary",
-        "summary": "Health counts for all projects explicitly authorized for this credential.",
+        "summary": "Health counts and storage observations for all projects explicitly authorized for this credential.",
         "responses": {
           "200": {
             "description": "Success",

@@ -109,7 +109,7 @@ local choices need no ADR.
 
 ## Deployment
 
-Overall runbook state: N/A. Guideline setup and updates
+Overall runbook state: READY (production only; no dev target). Guideline setup and updates
 never deploy. Each deployment requires a `READY` target in `DEPLOYMENT.md`,
 current access and passing pre-deployment gates for the exact revision or
 artifact. Follow the runbook, including post-deployment checks and rollback

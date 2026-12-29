@@ -52,6 +52,18 @@ test('demo connects two isolated projects with the same task name', { timeout: 9
     assert.equal(backup.snapshotId, drill.snapshotId)
     assert.equal(drill.state, 'succeeded')
     assert.equal(backup.testedAt, drill.finishedAt)
+    const summary = cli('summary').find((p) => p.project === project)
+    assert.equal(summary.workers, 1)
+    assert.equal(summary.storage.length, 1)
+    const [storage] = summary.storage
+    assert.equal(storage.workerId, backup.workerId)
+    assert.deepEqual(storage.repositoryRefs, [backup.repositoryRef])
+    assert.equal(storage.policies, count)
+    assert.equal(storage.fresh, count)
+    assert.equal(storage.usage.kind, 'volume')
+    assert.equal(storage.usage.stale, false)
+    assert(storage.usage.totalBytes > 0)
+    assert.equal(storage.usage.usedBytes + storage.usage.availableBytes, storage.usage.totalBytes)
     points.push(backup)
   }
   for (const field of ['snapshotId', 'repositoryId', 'workerId', 'bytes']) {

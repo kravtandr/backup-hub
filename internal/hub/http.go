@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/kravtandr/backup-hub/internal/config"
@@ -27,10 +28,11 @@ import (
 var spec embed.FS
 
 type Hub struct {
-	Disk   health.Sampler
-	DB     *store.DB
-	Config config.Hub
-	Clock  func() time.Time
+	poolReadings atomic.Pointer[map[string]config.StorageReading]
+	Disk         health.Sampler
+	DB           *store.DB
+	Config       config.Hub
+	Clock        func() time.Time
 }
 
 func (h *Hub) now() time.Time {

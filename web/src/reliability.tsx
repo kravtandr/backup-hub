@@ -32,27 +32,32 @@ function Certificate({ at, now }: { at?: string; now: string }) {
     {at ? 'TLS до ' + utc(at) : 'Срок TLS неизвестен'}
   </span>
 }
+export function ProjectList({ summary, switchProject, current }: Pick<Props, 'summary' | 'switchProject'> & { current?: string }) {
+  return (
+    <section className="card evidence">
+      <header className="blockTitle">
+        <h2>Доступные проекты</h2>
+        <span className="count">{summary.length}</span>
+      </header>
+      {summary.map((s) => (
+        <button type="button" className="row projectHealth" key={s.project} onClick={() => switchProject(s.project)}
+          aria-current={s.project === current} disabled={s.project === current}>
+          <b>{s.project}</b>
+          <span>Свежие копии · {s.fresh}/{s.policies}<small>Из них проверено · {s.tested}</small></span>
+          <span>Нет связи · {s.offline}<small>Ждут настроек · {s.pending}</small></span>
+          <span className={'badge ' + (s.openIncidents ? 'bad' : 'muted')}>Инциденты · {s.openIncidents}</span>
+          <Icon name={s.project === current ? 'project' : 'right'} size={16} />
+        </button>
+      ))}
+    </section>
+  )
+}
 export function ReliabilityPanel({ data, report, summary, open, switchProject }: Props) {
   const { now, running, queued } = report
   const backup = report.export
   return (
     <>
-      <section className="card evidence">
-        <header className="blockTitle">
-          <h2>Доступные проекты</h2>
-          <span className="count">{summary.length}</span>
-        </header>
-        {summary.map((s) => (
-          <button type="button" className="row projectHealth" key={s.project} onClick={() => switchProject(s.project)}
-            aria-current={s.project === report.project} disabled={s.project === report.project}>
-            <b>{s.project}</b>
-            <span>Свежие копии · {s.fresh}/{s.policies}<small>Из них проверено · {s.tested}</small></span>
-            <span>Нет связи · {s.offline}<small>Ждут настроек · {s.pending}</small></span>
-            <span className={'badge ' + (s.openIncidents ? 'bad' : 'muted')}>Инциденты · {s.openIncidents}</span>
-            <Icon name={s.project === report.project ? 'project' : 'right'} size={16} />
-          </button>
-        ))}
-      </section>
+      <ProjectList summary={summary} current={report.project} switchProject={switchProject} />
       <section className="card evidence">
         <header className="blockTitle">
           <h2>Восстановление · {report.project}</h2>

@@ -68,6 +68,7 @@ type StandbyCheck struct {
 	Interval  string `json:"interval"`
 }
 type Hub struct {
+	StoragePools        []StoragePool  `json:"storagePools,omitempty"`
 	AutoExport          *AutoExport    `json:"autoExport,omitempty"`
 	StandbyChecks       []StandbyCheck `json:"standbyChecks,omitempty"`
 	connections         []Connection
@@ -190,6 +191,9 @@ func Load(path string, dst any) error {
 	}
 	switch c := dst.(type) {
 	case *Hub:
+		for i := range c.StoragePools {
+			resolve(&c.StoragePools[i].UsageFile)
+		}
 		if c.AutoExport != nil {
 			resolve(&c.AutoExport.Directory)
 		}
@@ -325,7 +329,7 @@ func (h *Hub) Validate() error {
 		}
 		profiles[p.Project] = true
 	}
-	return nil
+	return h.validatePools()
 }
 
 // SFTP only accepts a preconfigured OpenSSH host alias. Authentication

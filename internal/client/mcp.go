@@ -71,7 +71,7 @@ func (c *Client) MCP() *mcp.Server {
 	tool(s, c, "projects_list", "projects", "List projects authorized for this credential. No project is selected for subsequent calls.", true, func(noArgs) Args { return Args{} })
 	tool(s, c, "capabilities", "capabilities", "List permitted sources, repositories and isolated destinations.", true, scope)
 	tool(s, c, "reliability", "reliability", "Read point age, restore duration, standby checks and local capacity for the selected project.", true, scope)
-	tool(s, c, "summary", "summary", "Read aggregate health for all explicitly granted projects.", true, func(noArgs) Args { return Args{} })
+	tool(s, c, "summary", "summary", "Read health and storage usage for all explicitly granted projects. Missing capacity is unknown; never sum shared volumes.", true, func(noArgs) Args { return Args{} })
 	tool(s, c, "status", "status", "Inspect freshness, workers, incidents, test results and recent runs.", true, scope)
 	tool(s, c, "project_preview", "project-preview", "Validate backup-hub.json including retention (last/daily/weekly/monthly/yearly) and replicaOf. Inspect all proposed changes. Omitted tasks are preserved.", true, func(m model.ProjectManifest) Args { return Args{Manifest: m} })
 	tool(s, c, "project_apply", "project-apply", "Apply the reviewed backup manifest atomically, then check status for worker acknowledgments.", false, func(v applyManifest) Args { return Args{Manifest: v.Manifest, ManifestRevision: v.Revision} })

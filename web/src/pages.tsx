@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Dashboard } from './dashboard'
 import { ReliabilityPanel } from './reliability'
 import { Agent } from './agent'
 import { Icon, Woodland } from './art'
@@ -25,7 +26,8 @@ import { Badge, Empty } from './dialogs'
 import type { Open } from './dialogs'
 
 export const pages = {
-  overview: 'Обзор',
+  summary: 'Общий обзор',
+  overview: 'Обзор проекта',
   tasks: 'Задачи',
   snapshots: 'Снимки',
   history: 'Запуски',
@@ -382,6 +384,9 @@ export function Content({ data, open, page, list, audit, incidents, reliability,
   const search = query.trim().toLowerCase()
   const props = { data, open, search }
   const n = data.notifications
+  if (page === 'summary') return summary
+    ? <Dashboard rows={summary} now={data.now} switchProject={switchProject} />
+    : <Empty>Загружаем общий обзор…</Empty>
   if (page === 'reliability') return reliability && summary
     ? <ReliabilityPanel data={data} report={reliability} summary={summary} open={open} switchProject={switchProject} />
     : <Empty>Загружаем результаты проверок…</Empty>

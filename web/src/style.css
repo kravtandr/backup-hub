@@ -1980,3 +1980,206 @@ dialog[open]::backdrop {
   min-width: 0;
   padding-inline: 7px;
 }
+
+/* The fleet page groups destinations, not logical snapshot sizes. */
+nav > a:first-child {
+  margin-top: 21px;
+}
+nav > a:first-child + .group {
+  margin-top: 19px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fleetMetrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 21px 0;
+  font-variant-numeric: tabular-nums;
+  background: linear-gradient(110deg, var(--panel) 48%, var(--sand));
+}
+.fleetMetric {
+  --start: clamp(16px, 1.8vw, 26px);
+  padding-inline: var(--start);
+  position: relative;
+}
+.fleetMetric + .fleetMetric {
+  border-left: 1px solid var(--border);
+}
+.fleetMetric dt,
+.fleetMetric dd {
+  padding-left: 50px;
+}
+.fleetMetric dt {
+  font-size: 13px;
+  color: var(--grey);
+}
+.fleetMetric .tile {
+  position: absolute;
+  left: var(--start);
+  top: 50%;
+  transform: translateY(-50%);
+}
+.fleetMetric dd {
+  font-size: 26px;
+  font-weight: 640;
+  letter-spacing: -0.75px;
+  line-height: 1.25;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
+.fleetMetric dd span {
+  font-size: 15px;
+  letter-spacing: normal;
+  font-weight: 500;
+  color: var(--grey);
+}
+.storageRow {
+  grid-template-columns: minmax(145px, 1fr) minmax(295px, 1.65fr) minmax(150px, .85fr);
+  gap: 18px clamp(18px, 2.5vw, 36px);
+  padding-block: 20px;
+}
+.storageName,
+.usageNumbers,
+.usageDetails,
+.fillLine {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+.storageName b {
+  font-size: 15px;
+}
+.storageHealth .pip {
+  margin-right: 3px;
+  vertical-align: 1px;
+}
+.usageNumbers,
+.usageDetails {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.usageNumbers {
+  font-size: 13px;
+  color: var(--grey);
+}
+.usageNumbers strong {
+  color: var(--green);
+  font-size: 14px;
+}
+.usageNumbers strong.condition {
+  color: var(--danger);
+}
+.outdated .usageNumbers strong {
+  color: var(--grey);
+}
+.fillLine {
+  font-size: 12px;
+  font-weight: 590;
+  color: var(--text);
+  margin-top: 3px;
+}
+.fillLine > span {
+  flex: none;
+  white-space: nowrap;
+}
+.fillLine meter {
+  flex: 1;
+  --fill: var(--plum);
+  appearance: none;
+  width: 100%;
+  min-width: 0;
+  height: 8px;
+  background: var(--line);
+  border: none;
+  border-radius: 99px;
+  overflow: hidden;
+}
+.fillLine meter.atLimit {
+  --fill: var(--danger);
+}
+.outdated .fillLine meter {
+  --fill: var(--grey);
+}
+.fillLine meter::-webkit-meter-bar {
+  border: none;
+  background: var(--line);
+}
+.fillLine meter::-webkit-meter-optimum-value {
+  background: var(--fill);
+  border-radius: 99px;
+}
+.fillLine meter::-moz-meter-bar {
+  background: var(--fill);
+  border-radius: 99px;
+}
+.usageDetails {
+  font-size: 12px;
+}
+.unmeasured {
+  color: var(--grey);
+}
+@media (max-width: 1150px) {
+  .fleetMetric dt,
+  .fleetMetric dd {
+    padding-left: 40px;
+  }
+  .fleetMetric .tile {
+    width: 32px;
+    height: 32px;
+  }
+}
+@media (max-width: 850px) {
+  .fleetMetrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 18px;
+    padding-block: 18px;
+  }
+  .fleetMetric:nth-child(odd) {
+    border: none;
+  }
+  .storageRow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    padding-block: 16px;
+  }
+  .storageUsage,
+  .unmeasured {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .storageHealth {
+    text-align: right;
+  }
+}
+@media (max-width: 580px) {
+  .fleetMetric {
+    --start: 14px;
+  }
+  .fleetMetric dt,
+  .fleetMetric dd {
+    padding-left: 0;
+  }
+  .fleetMetric dt {
+    font-size: 12.5px;
+  }
+  .fleetMetric dd {
+    font-size: 23px;
+  }
+  .fleetMetric .tile,
+  .storageName .tile {
+    display: none;
+  }
+  .storageRow {
+    padding-inline: 16px;
+    gap: 12px 8px;
+  }
+  .storageHealth,
+  .storageRow small {
+    font-size: 12px;
+  }
+  .picker {
+    max-width: 38vw;
+  }
+}

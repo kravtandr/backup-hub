@@ -364,7 +364,8 @@ export type API = <T>(
 ) => Promise<T>
 export function api(token: string, onDemo: () => void, project: string): API {
   return async <T>(path: string, method = 'GET', body?: unknown, headers?: Record<string, string>, signal?: AbortSignal) => {
-    if (path !== 'projects' && !project) throw new RequestError('PROJECT_REQUIRED')
+    const directory = path === 'projects' || path === 'summary'
+    if (!directory && !project) throw new RequestError('PROJECT_REQUIRED')
     const res = await fetch('/v1/' + path, {
       method,
       cache: 'no-store',
@@ -375,7 +376,7 @@ export function api(token: string, onDemo: () => void, project: string): API {
         'X-Backup-Hub': 'console',
         ...(token ? { Authorization: 'Bearer ' + token } : {}),
         ...headers,
-        ...(path === 'projects' ? {} : { 'X-Backup-Project': project }),
+        ...(directory ? {} : { 'X-Backup-Project': project }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     }).catch(() => {
@@ -406,7 +407,29 @@ export async function refreshRun(call: API, run: Run, signal: AbortSignal) {
   return next
 }
 
+export type StorageUsage = {
+  kind: 'volume' | 'quota' | 'usage' | 'current-objects'
+  at: string
+  stale: boolean
+  usedBytes: number
+  totalBytes?: number
+  availableBytes?: number
+  daysLeft?: number
+}
+export type StorageStatus = {
+  workerId: string
+  pool?: string
+  repositoryRefs: string[]
+  backend: 'local' | 'rest' | 'sftp' | 's3' | 'mixed' | 'unknown'
+  online: boolean
+  policies: number
+  fresh: number
+  latestPointAt?: string
+  usage?: StorageUsage
+}
 export type ProjectSummary = {
+  workers?: number
+  storage?: StorageStatus[]
   project: string
   policies: number
   fresh: number
@@ -414,6 +437,14 @@ export type ProjectSummary = {
   offline: number
   pending: number
   openIncidents: number
+}
+// Do not render a partial directory as an all-project total, or expose
+// unexpected projects when the grant list has changed since sign-in.
+export function checkSummary(projects: string[], rows: ProjectSummary[]) {
+  const expected = new Set(projects)
+  if (!Array.isArray(rows) || rows.some((row) => !expected.delete(row?.project)) || expected.size)
+    throw new RequestError('PROJECT_MISMATCH')
+  return rows
 }
 export type Space = {
   kind: 'state' | 'staging' | 'repository' | 'hub'
