@@ -112,6 +112,8 @@ bhctl summary
 bhctl reliability
 ```
 
+The console opens on **Общий обзор** (All projects, `#summary`). See fresh backups, workers, incidents and storage across the projects your token can read. Select a project for its own overview (`#overview`). Local repository volumes show used (including reserved), free and total bytes, fill percentage and an estimate when available. Jobs sharing a destination do not multiply its space. For REST, SFTP and S3, configure a [storage pool measurement](docs/operations.md#storage-pools) on the Hub. Missing or stale measurements and unknown quotas are not zero free space.
+
 The **Reliability** page, CLI and MCP expose `summary` for explicitly granted projects and `reliability` for one project. `GET /healthz` checks HTTP, `GET /readyz` also checks local SQLite. For `GET /metrics` use HTTPS, a viewer bearer token and `X-Backup-Project` for multi-project credentials. Point age is measured against the configured RPO; data restore duration excludes the application restart and cutover.
 
 Manual `backup` and `verify` have a one-hour start deadline. Reuse the same key after a lost reply. Reconcile uncertain delivery before requesting another operation. Suspect snapshots (`reviewReason`) remain available for explicit review but do not advance the trusted recovery point or signal the external monitor. A complete catalogue after `verify` can flag missing snapshots, which cannot be selected for recovery.

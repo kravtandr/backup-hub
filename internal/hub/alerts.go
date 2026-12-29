@@ -159,6 +159,7 @@ func (c *call) countFailure(r model.Run) {
 // while the SQLite transaction is open.
 func (h *Hub) Inspect() error {
 	now := h.now()
+	h.samplePools(now)
 	var disk model.Space
 	if h.Config.DB != "" {
 		disk = h.Disk.Read("hub", "", filepath.Dir(h.Config.DB), now)

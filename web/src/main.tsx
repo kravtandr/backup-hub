@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { api, incidentRows, RequestError, timestamp } from './data'
+import { api, checkSummary, incidentRows, RequestError, timestamp } from './data'
 import type { Incident, Operation, Overview, Projects, Run, Reliability, ProjectSummary } from './data'
 import { Icon } from './art'
 import { Sheet } from './dialogs'
@@ -53,7 +53,7 @@ function Toast({ text, index }: { text: string; index: number }) {
 
 function Brand({ onClick }: { onClick?: () => void }) {
   return (
-    <a className="brand" href="#overview" onClick={onClick}>
+    <a className="brand" href="#summary" onClick={onClick}>
       <img alt="" width="48" height="48" src="/squirrel.png" />
       <span>Backup Hub</span>
     </a>
@@ -98,7 +98,7 @@ function Login({ error, submit, busy }: { error: string; submit: (value: string)
 }
 function currentPage(): Page {
   const hash = location.hash.slice(1)
-  return Object.hasOwn(pages, hash) ? (hash as Page) : 'overview'
+  return Object.hasOwn(pages, hash) ? (hash as Page) : 'summary'
 }
 type View = { reliability?: Reliability; summary?: ProjectSummary[]; data: Overview; list?: Run[]; audit?: Audit[]; incidents?: Incident[]; section: Page; before?: string }
 function App() {
@@ -166,7 +166,7 @@ function App() {
     }
   }, [])
   useEffect(() => {
-    document.title = [pages[page], project, 'Backup Hub'].filter(Boolean).join(' · ')
+    document.title = [pages[page], page !== 'summary' && project, 'Backup Hub'].filter(Boolean).join(' · ')
   }, [page, project])
   useEffect(() => {
     if (login) return
@@ -174,7 +174,7 @@ function App() {
       timer: number
     const poll = async () => {
       try {
-        if (!project) {
+        if (!project || !directory) {
           const allowed = await call<Projects>('projects')
           if (!active) return
           if (!allowed.projects.includes(allowed.defaultProject)) throw new RequestError('INVALID_PROJECT')
@@ -182,7 +182,13 @@ function App() {
           setProject(allowed.defaultProject)
           return
         }
-        const data = await call<Overview>('status')
+        const [data, summary, reliability] = await Promise.all([
+          call<Overview>('status'),
+          page === 'summary' || page === 'reliability'
+            ? call<ProjectSummary[]>('summary').then((rows) => checkSummary(directory.projects, rows))
+            : undefined,
+          page === 'reliability' ? call<Reliability>('reliability') : undefined,
+        ])
         if (!active) return
         if (page === 'audit' && data.role !== 'owner') {
           location.hash = 'overview'
@@ -195,9 +201,6 @@ function App() {
         const list = page === 'snapshots' || page === 'history' ? await call<Run[]>(url) : undefined
         if (list?.some((run) => run.project !== project)) throw new RequestError('PROJECT_MISMATCH')
         const audit = page === 'audit' ? await call<Audit[]>('audit') : undefined
-        const [reliability, summary] = page === 'reliability'
-          ? await Promise.all([call<Reliability>('reliability'), call<ProjectSummary[]>('summary')])
-          : []
         if (active) {
           setView({ data, list, audit, incidents, reliability, summary, section: page, before })
           setError('')
@@ -222,7 +225,7 @@ function App() {
       active = false
       window.clearTimeout(timer)
     }
-  }, [call, token, project, page, before, generation, login])
+  }, [call, token, directory, project, page, before, generation, login])
   if (login && location.protocol !== 'https:')
     return (
       <main className="login">
@@ -276,6 +279,16 @@ function App() {
     setProject(next)
     window.scrollTo(0, 0)
   }
+  const global = page === 'summary'
+  const selectProject = (next: string) => {
+    if (!next) {
+      location.hash = 'summary'
+      return
+    }
+    if (!directory.projects.includes(next)) return
+    switchProject(next)
+    if (global) location.hash = 'overview'
+  }
   const visible = view.section === page && view.before === before
   const list = visible ? view.list : undefined
   const incidents = visible ? view.incidents : undefined
@@ -305,7 +318,8 @@ function App() {
         )}
       </div>
       <nav aria-label="Основная навигация">
-        <div className="group">Управление</div>
+        {link('summary')}
+        <div className="group" title={project}>{global ? 'Проект · ' + project : 'Управление'}</div>
         {link('overview')}
         {link('tasks')}
         {link('snapshots')}
@@ -368,25 +382,22 @@ function App() {
             ) : (
               <Icon name="project" size={18} />
             )}
-            {directory.projects.length > 1 ? (
-              <div className="picker">
-                <select
-                  aria-label="Проект"
-                  title={project}
-                  value={project}
-                  onChange={(e) => switchProject(e.target.value)}
-                >
-                  {directory.projects.map((name) => (
-                    <option key={name} value={name}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
-                <Icon name="down" size={15} />
-              </div>
-            ) : (
-              <b title={project}>{project}</b>
-            )}
+            <div className="picker">
+              <select
+                aria-label="Проект"
+                title={global ? 'Все проекты' : project}
+                value={global ? '' : project}
+                onChange={(e) => selectProject(e.target.value)}
+              >
+                <option value="">Все проекты</option>
+                {directory.projects.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+              <Icon name="down" size={15} />
+            </div>
             <span className="breadcrumb">
               <Icon name="right" size={14} />
               {pages[page]}
@@ -456,7 +467,7 @@ function App() {
               audit={view.audit}
               reliability={visible ? view.reliability : undefined}
               summary={visible ? view.summary : undefined}
-              switchProject={switchProject}
+              switchProject={selectProject}
             />
           )}
           {!switching && (cursor || before) && (

@@ -100,7 +100,7 @@ func TestPublicContract(t *testing.T) {
 	for name, value := range map[string]any{
 		"Origin": model.Origin{}, "Retention": model.Retention{}, "RetentionDecision": model.RetentionDecision{}, "RetentionResult": model.RetentionResult{}, "CopyCoverage": CopyCoverage{},
 		"Progress": model.Progress{}, "Observation": model.Observation{}, "Space": model.Space{}, "CatalogResult": model.CatalogResult{},
-		"Reliability": Reliability{}, "PolicyHealth": PolicyHealth{}, "WorkerHealth": WorkerHealth{}, "ProjectSummary": ProjectSummary{}, "ExportStatus": ExportStatus{},
+		"Reliability": Reliability{}, "PolicyHealth": PolicyHealth{}, "WorkerHealth": WorkerHealth{}, "ProjectSummary": ProjectSummary{}, "StorageStatus": StorageStatus{}, "StorageUsage": StorageUsage{}, "ExportStatus": ExportStatus{},
 		"Projects": model.Projects{}, "ProjectManifest": model.ProjectManifest{}, "BackupSpec": model.BackupSpec{},
 		"ProjectPreview": model.ProjectPreview{}, "Preview": model.PolicyPreview{}, "RestoreDecision": model.RestoreDecision{},
 		"Policy": model.Policy{}, "Plan": model.Plan{}, "Target": model.Target{}, "Grant": model.Grant{},
